@@ -55,7 +55,7 @@ import { cronInput } from '@/components/CronEditor'
 import { icons, type IconNode } from '@/lib/icons'
 import { LOG_FILTERS, logRow, maskInstanceId, type LogFilterKey } from '@/lib/logs'
 import { currentMode, setThemeMode, type ThemeMode } from '@/lib/theme'
-import { afterSettingsChanged, pushDailyReport, testNotification } from '@/lib/actions'
+import { afterSettingsChanged, pushDailyReport, reportError, testNotification } from '@/lib/actions'
 import { toast } from '@/lib/store'
 
 type Tab = 'accounts' | 'ddns' | 'turnstile' | 'telegram' | 'bark' | 'report' | 'logs' | 'devices' | 'system'
@@ -1040,7 +1040,7 @@ export class SettingsModal {
       await afterSettingsChanged()
       changed = true
     } catch (error) {
-      toast(error instanceof ApiError ? error.message : '保存失败', 'danger')
+      reportError(error, '保存失败')
     } finally {
       // 同 runSave：先复位 saving 再重绘，否则底栏会停在「保存中…」
       this.saving = false
@@ -1061,7 +1061,7 @@ export class SettingsModal {
       await afterSettingsChanged()
       changed = true
     } catch (error) {
-      toast(error instanceof ApiError ? error.message : '删除失败', 'danger')
+      reportError(error, '删除失败')
     } finally {
       // 同 runSave：先复位 saving 再重绘，否则底栏会停在「保存中…」
       this.saving = false
@@ -1700,7 +1700,7 @@ export class SettingsModal {
       this.syncDrafts(savedTab)
       changed = true
     } catch (error) {
-      toast(error instanceof ApiError ? error.message : failureMessage, 'danger')
+      reportError(error, failureMessage)
     } finally {
       this.saving = false
       // 必须先把 saving 置回 false 再重绘：renderContent 末尾会调

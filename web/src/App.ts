@@ -135,11 +135,12 @@ export class App {
   private configureLogin(session: Readonly<AppState['session']>): void {
     if (!this.loginModal) return
     // 会话确认后才建立登录表单；未登录时首屏会话同时提供站点密钥。
+    // 密钥变化（如退出后重新探测）只重建校验组件，表单与已输入的凭据保留。
     this.loginModal.configure(session?.turnstile_site_key ?? '')
   }
 
   private onStateChange(state: Readonly<AppState>): void {
-    // 会话配置可能稍后更新（例如退出登录），不重建表单、不打断输入。
+    // 会话配置可能稍后更新（例如会话失效后重新探测），不重建表单、不打断输入。
     this.configureLogin(state.session)
     if (state.phase !== this.lastPhase) {
       this.lastPhase = state.phase

@@ -495,7 +495,12 @@ async fn handle_login(app: &AppCtx, mut req: Request) -> worker::Result<Response
                     );
                 }
                 Err(err) => {
-                    return error_response_with_code(502, err, "turnstile_unavailable");
+                    log_error!("Turnstile 校验服务异常：{err}");
+                    return error_response_with_code(
+                        502,
+                        "人机校验服务暂时不可用，请稍后重试",
+                        "turnstile_unavailable",
+                    );
                 }
             }
         }

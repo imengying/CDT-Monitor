@@ -14,6 +14,10 @@
  * 2. token 一次性，提交失败后必须 `reset()`；
  * 3. 销毁时必须 `remove()`，否则反复进出登录页会泄漏 widget。
  *
+ * 站点密钥由会话接口提供，可能在表单显示后才到达或变化（退出、会话失效）；
+ * `configure()` 只替换校验组件，不重建表单。过期/超时/出错回调都会触发
+ * `reset()` 重新执行校验，脚本加载失败后点击登录会重试加载。
+ *
  * 提交按钮不等待 token：静默校验的完成时机不可控，按钮只要求「已填密码
  * 且未在提交中」。token 在提交瞬间读取（`getResponse()` 兜底），尚未就绪
  * 则提示用户稍候重试。
@@ -86,6 +90,7 @@ export class LoginModal {
   private submitting = false
   private disposed = false
   private renderStarted = false
+  private widgetVersion = 0
 
   constructor(private siteKey: string) {
     this.usernameInput = textInput({
@@ -168,29 +173,51 @@ export class LoginModal {
     )
   }
 
-  /** 会话接口返回后启用组件，不重建表单，也不打断用户输入。 */
+  /** 会话配置变化时同步组件，不重建表单，也不打断已输入的凭据。 */
   configure(siteKey: string): void {
-    if (this.disposed || this.siteKey.trim() || !siteKey.trim()) return
-    this.siteKey = siteKey
-    this.widgetSection.dataset.role = 'turnstile-section'
-    this.widgetSection.hidden = false
-    void this.renderWidget()
+    if (this.disposed) return
+    const nextKey = siteKey.trim()
+    if (nextKey === this.siteKey.trim()) return
+
+    this.siteKey = nextKey
+    this.widgetVersion += 1
+    this.removeWidget()
+    this.token = ''
+    this.widgetSection.dataset.role = nextKey ? 'turnstile-section' : 'turnstile-off'
+    this.widgetSection.hidden = !nextKey
+    this.hideError()
+    this.syncSubmitState()
+    if (nextKey) void this.renderWidget()
+  }
+
+  private removeWidget(): void {
+    if (this.widgetId !== null && window.turnstile) {
+      window.turnstile.remove(this.widgetId)
+      this.widgetId = null
+    }
+    this.widgetHost.replaceChildren()
+  }
+
+  private showScriptError(): void {
+    this.renderStarted = false
+    this.showError('人机校验组件加载失败，填写密码后点击登录可重试')
   }
 
   /** 渲染小组件。 */
   private async renderWidget(): Promise<void> {
     if (this.renderStarted || this.disposed || !this.siteKey.trim()) return
+    const version = this.widgetVersion
     this.renderStarted = true
     try {
       await preloadTurnstileScript()
     } catch {
-      if (!this.disposed) this.showError('人机校验组件加载失败，请刷新页面重试')
+      if (!this.disposed && version === this.widgetVersion) this.showScriptError()
       return
     }
-    if (this.disposed) return
+    if (this.disposed || version !== this.widgetVersion) return
 
     if (!window.turnstile) {
-      this.showError('人机校验组件加载失败，请刷新页面重试')
+      this.showScriptError()
       return
     }
 
@@ -214,22 +241,16 @@ export class LoginModal {
       },
 
       'expired-callback': () => {
-        this.token = ''
-        this.widgetSection.hidden = false
-        this.syncSubmitState()
+        this.resetWidget()
       },
 
       'error-callback': () => {
-        this.token = ''
-        this.widgetSection.hidden = false
-        this.syncSubmitState()
+        this.resetWidget()
         this.showError('人机校验出错，请重试')
       },
 
       'timeout-callback': () => {
-        this.token = ''
-        this.widgetSection.hidden = false
-        this.syncSubmitState()
+        this.resetWidget()
       },
 
       'unsupported-callback': () => {
@@ -242,6 +263,7 @@ export class LoginModal {
 
   /** 重置小组件（token 一次性，失败后必须重置）。 */
   private resetWidget(): void {
+    if (this.disposed) return
     this.token = ''
     this.widgetSection.hidden = false
     if (this.widgetId !== null && window.turnstile) {
@@ -309,6 +331,10 @@ export class LoginModal {
 
     const token = this.currentToken()
     if (this.siteKey.trim() && !token) {
+      if (!this.renderStarted) {
+        void this.renderWidget()
+        return
+      }
       this.showError('人机校验尚未完成，请稍候重试')
       return
     }
@@ -329,6 +355,8 @@ export class LoginModal {
       this.token = ''
       await afterLogin()
     } catch (error) {
+      // 登录密码错误也由 HTTP 401 表示，必须保留表单并提示凭证错误。
+      if (this.disposed) return
       this.showError(error instanceof ApiError ? error.message : '登录失败，请稍后重试')
       // token 已被消费，必须重新获取
       this.resetWidget()
@@ -341,9 +369,6 @@ export class LoginModal {
   /** 卸载时移除 widget 与定时器。 */
   dispose(): void {
     this.disposed = true
-    if (this.widgetId !== null && window.turnstile) {
-      window.turnstile.remove(this.widgetId)
-      this.widgetId = null
-    }
+    this.removeWidget()
   }
 }

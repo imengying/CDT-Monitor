@@ -5,7 +5,7 @@
  * 组件只负责渲染与转发用户事件。
  *
  * 统一约定：
- * * 任何 401 都会调用 `handleUnauthorized()`，把界面切回登录页；
+ * * 任何受保护接口的 401 都会调用 `handleUnauthorized()`，把界面切回登录页；
  * * 所有失败都以 toast 形式反馈，不抛给调用方（除了需要就地展示的）；
  * * 写操作完成后自动刷新受影响的数据（概览 / 图表 / 设置）。
  */
@@ -13,16 +13,34 @@
 import { ApiError, api, type NotifyPreview, type SettingsResponse } from '@/api/client'
 import { store, toast } from '@/lib/store'
 
-/** 会话失效：清空数据并回到登录页。 */
+/** 会话失效：清空数据和旧会话配置，再回到登录页获取最新的人机校验配置。 */
 function handleUnauthorized(notifyUser = true): void {
+  const state = store.get()
+  if (state.phase === 'unauthenticated') return
+  if (state.phase !== 'booting' && !state.session?.authenticated) return
   store.patch({
     phase: 'unauthenticated',
+    session: null,
     overview: null,
     settings: null,
     overviewError: '',
   })
+  void refreshLoginConfiguration()
   if (notifyUser) {
     toast('会话已失效，请重新登录', 'warn')
+  }
+}
+
+/** 只刷新公开登录配置，避免把并发 401 变成重复的后台数据请求。 */
+async function refreshLoginConfiguration(): Promise<void> {
+  try {
+    const session = await api.session()
+    // 较早的 401 不应覆盖一次已经成功的新登录。
+    if (store.get().phase === 'unauthenticated' && !session.authenticated) {
+      store.patch({ session })
+    }
+  } catch {
+    // 保留可填写的登录表单；用户仍可重新加载页面重试配置探测。
   }
 }
 
@@ -72,14 +90,18 @@ export async function afterLogin(): Promise<void> {
 export async function logout(): Promise<void> {
   try {
     await api.logout()
+    handleUnauthorized(false)
+    toast('已退出登录', 'ok')
   } catch (error) {
+    // 退出接口返回 401 说明服务端会话已不存在，同样视为退出成功。
+    if (error instanceof ApiError && error.isUnauthorized) {
+      handleUnauthorized(false)
+      toast('已退出登录', 'ok')
+      return
+    }
     reportError(error, '退出登录失败，请重试')
-    return
   }
-  handleUnauthorized(false)
-  toast('已退出登录', 'ok')
 }
-
 
 // ---------------------------------------------------------------------------
 // 概览

@@ -41,9 +41,9 @@ export class ApiError extends Error {
     this.code = code
   }
 
-  /** 会话失效。 */
+  /** 受保护会话失效；登录时凭证错误的 401 必须由登录表单自身处理。 */
   get isUnauthorized(): boolean {
-    return this.status === 401
+    return this.status === 401 && this.code !== 'invalid_credentials'
   }
 
   /** 需要一次性人机校验（Turnstile token 已被消费）。 */

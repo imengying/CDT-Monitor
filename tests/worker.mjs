@@ -18,6 +18,7 @@ state.networkPages = null
 state.balanceCalls = 0
 state.instanceCalls = 0
 state.publicIp = null
+state.turnstileStatus = 200
 state.dnsRecords = []
 state.dnsCalls = 0
 state.dnsDeletes = 0
@@ -89,6 +90,12 @@ const monitor = { name: 'monitor',
         return Response.json({ success: false, errors: [{ code: 10001 }] }, { status: 500 })
       }
       return ok(record)
+    }
+    if (url.hostname === 'challenges.cloudflare.com') {
+      assert.equal(url.pathname, '/turnstile/v0/siteverify')
+      if (state.turnstileStatus !== 200) return new Response('upstream diagnostic details', { status: state.turnstileStatus })
+      const form = new URLSearchParams(await request.text())
+      return Response.json({ success: form.get('response') === 'valid-token' })
     }
     const action = url.searchParams.get('Action')
     if (['DescribeInstances', 'DescribeNetworkInterfaces', 'StartInstance', 'StopInstance'].includes(action)) {
@@ -1623,11 +1630,26 @@ try {
   assert.equal(attempts.filter(r => r.status === 429).length, 2)
   console.log('✓ 并发登录尝试也受原子限流约束')
 
-  await db.prepare("INSERT INTO settings (key, value, updated_at) VALUES ('turnstile', '{broken', 0)").run()
+  await api('settings/turnstile', 'PUT', { enabled: true, site_key: 'fixture-site', secret_key: 'fixture-secret' })
+  await db.prepare("INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES ('turnstile', '{broken', 0)").run()
   response = await request('auth/login', 'POST', { username: 'review', password: 'test-password-only' }, '192.0.2.3')
   assert.equal(response.status, 500)
   assert.equal((await response.json()).code, 'turnstile_broken')
   console.log('✓ 人机校验配置损坏时拒绝登录')
+
+  await db.prepare("UPDATE settings SET value = '{\"enabled\":false}', updated_at = 0 WHERE key = 'turnstile'").run()
+  await api('settings/turnstile', 'PUT', { enabled: true, site_key: 'fixture-site', secret_key: 'fixture-secret' })
+  const verification = await request('auth/login', 'POST', { username: 'review', password: 'test-password-only', turnstile_token: 'valid-token' }, '192.0.2.4')
+  assert.equal(verification.status, 200)
+  response = await request('auth/login', 'POST', { username: 'review', password: 'test-password-only', turnstile_token: 'rejected-token' }, '192.0.2.4')
+  assert.equal(response.status, 403)
+  assert.equal((await response.json()).error, '人机校验未通过，请刷新页面后重试')
+  state.turnstileStatus = 503
+  response = await request('auth/login', 'POST', { username: 'review', password: 'test-password-only', turnstile_token: 'valid-token' }, '192.0.2.4')
+  assert.equal(response.status, 502)
+  assert.deepEqual(await response.json(), { error: '人机校验服务暂时不可用，请稍后重试', code: 'turnstile_unavailable' })
+  state.turnstileStatus = 200
+  console.log('✓ 人机校验执行后生效，失败与上游错误只返回简短摘要')
 
   // 在独立时钟的 Worker 中复用本地 D1，实际投递巡检和维护队列。
   const year = new Date().getUTCFullYear() + 1
