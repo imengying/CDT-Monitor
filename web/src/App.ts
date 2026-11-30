@@ -82,8 +82,10 @@ export class App {
     store.subscribe((state) => this.onStateChange(state))
   }
 
-  /** 启动应用。 */
+  /** 启动应用：先显示启动页，再探测会话；已登录用户不经过登录表单。 */
   start(): void {
+    this.lastPhase = store.get().phase
+    this.switchPhase(store.get())
     void bootstrap()
     this.schedulePoll()
 
@@ -130,9 +132,15 @@ export class App {
   // 状态分发
   // -------------------------------------------------------------------------
 
+  private configureLogin(session: Readonly<AppState['session']>): void {
+    if (!this.loginModal) return
+    // 会话确认后才建立登录表单；未登录时首屏会话同时提供站点密钥。
+    this.loginModal.configure(session?.turnstile_site_key ?? '')
+  }
+
   private onStateChange(state: Readonly<AppState>): void {
-    // 会话可能在首屏表单之后才返回，此时阶段不变，也必须补上 Turnstile 配置。
-    this.loginModal?.configure(state.session?.turnstile_site_key ?? '')
+    // 会话配置可能稍后更新（例如退出登录），不重建表单、不打断输入。
+    this.configureLogin(state.session)
     if (state.phase !== this.lastPhase) {
       this.lastPhase = state.phase
       this.switchPhase(state)
@@ -156,9 +164,8 @@ export class App {
       return
     }
     if (state.phase === 'unauthenticated') {
-      // 首屏表单保持同一个组件，会话返回后补挂验证，不清空用户已输入的内容。
-      const login = this.loginModal ?? this.renderLogin('')
-      login.configure(state.session?.turnstile_site_key ?? '')
+      if (!this.loginModal) this.renderLogin(state.session?.turnstile_site_key ?? '')
+      this.configureLogin(state.session)
       return
     }
     this.renderShell(state)
