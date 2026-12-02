@@ -9,10 +9,18 @@ pub(super) struct PendingAlert {
 }
 
 impl Scheduler {
-    pub(super) async fn dns_reconcile(&self, account: &AccountRow, instance: &InstanceInfo) {
-        if !account.is_enabled()
-            || !DnsSettings::from_account(account).enabled
-            || !(instance.is_running() || instance.is_stopped())
+    /// None 只用于按实例 ID 成功查询到空列表。
+    pub(super) async fn dns_reconcile(
+        &self,
+        account: &AccountRow,
+        instance: Option<&InstanceInfo>,
+    ) {
+        let config = DnsSettings::from_account(account);
+        if !account.is_enabled() || !config.enabled {
+            return;
+        }
+        if instance.is_some_and(|i| !i.is_running() && !i.is_stopped())
+            && !config.state.missing_once
         {
             return;
         }
@@ -22,18 +30,24 @@ impl Scheduler {
     }
 
     /// 自动化已更新快照的过渡态不能拿来添加或删除解析。
-    pub(super) async fn dns_reconcile_snapshot(&self, account: &AccountRow) {
+    pub(super) async fn dns_reconcile_snapshot(&self, account: &AccountRow, missing: bool) {
         if !account.is_enabled() || !DnsSettings::from_account(account).enabled {
             return;
         }
-        if let Ok(instances) = self.db.snapshot_instances(account.id).await
+        if missing {
+            self.dns_reconcile(account, None).await;
+        } else if let Ok(instances) = self.db.snapshot_instances(account.id).await
             && let Some(instance) = instances.first()
         {
-            self.dns_reconcile(account, instance).await;
+            self.dns_reconcile(account, Some(instance)).await;
         }
     }
 
-    async fn dns_reconcile_inner(&self, id: i64, instance: &InstanceInfo) -> worker::Result<()> {
+    async fn dns_reconcile_inner(
+        &self,
+        id: i64,
+        instance: Option<&InstanceInfo>,
+    ) -> worker::Result<()> {
         let Some(account) = self.db.get_account(id).await? else {
             return Ok(());
         };
@@ -41,21 +55,38 @@ impl Scheduler {
         if !config.enabled {
             return Ok(());
         }
-        let target = self.db.get_ddns_config().await?;
         let before = config.state.clone();
+        if let Some(instance) = instance {
+            config.state.missing_once = false;
+            if !instance.is_running() && !instance.is_stopped() {
+                if before.missing_once {
+                    self.db.save_dns(id, &config).await?;
+                }
+                return Ok(());
+            }
+        } else {
+            if config.state.published_ip.is_none() && config.state.pending_ip.is_none() {
+                return Ok(());
+            }
+            if !before.missing_once {
+                config.state.missing_once = true;
+                return self.db.save_dns(id, &config).await;
+            }
+        }
+        let target = self.db.get_ddns_config().await?;
+        let running = instance.is_some_and(InstanceInfo::is_running);
+        let ip = instance
+            .and_then(|i| i.public_ip.as_deref())
+            .filter(|ip| ip.parse::<std::net::Ipv4Addr>().is_ok());
         let result =
-            crate::runtime::timeout(7_000, self.dns_sync(id, &mut config, &target, instance))
+            crate::runtime::timeout(7_000, self.dns_sync(id, &mut config, &target, running, ip))
                 .await
                 .unwrap_or_else(|_| Err("Cloudflare DNS 同步超时，稍后重试".into()));
-        self.dns_result(
-            &account,
-            &target,
-            &mut config,
-            before,
-            result,
-            instance.is_running(),
-        )
-        .await
+        if result.is_ok() {
+            config.state.missing_once = false;
+        }
+        self.dns_result(&account, &target, &mut config, before, result, running)
+            .await
     }
 
     async fn dns_sync(
@@ -63,7 +94,8 @@ impl Scheduler {
         id: i64,
         config: &mut DnsSettings,
         target: &DdnsConfig,
-        instance: &InstanceInfo,
+        running: bool,
+        ip: Option<&str>,
     ) -> Result<(), String> {
         if !target.configured() {
             return Err("请先在控制台设置的 DDNS 中配置域名和凭据".into());
@@ -98,15 +130,11 @@ impl Scheduler {
                 ..Default::default()
             };
         }
-        let ip = instance
-            .public_ip
-            .as_deref()
-            .filter(|ip| ip.parse::<std::net::Ipv4Addr>().is_ok());
         // 先清理历史归属；运行中的当前地址由下面的发布步骤核实。
-        let keep_ip = ip.filter(|_| instance.is_running());
+        let keep_ip = ip.filter(|_| running);
         self.dns_delete_ips(id, target, &token, &mut config.state, ip, keep_ip)
             .await?;
-        if instance.is_stopped() {
+        if !running {
             return Ok(());
         }
         let Some(ip) = ip else {

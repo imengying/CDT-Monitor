@@ -55,7 +55,7 @@ import { cronInput } from '@/components/CronEditor'
 import { icons, type IconNode } from '@/lib/icons'
 import { LOG_FILTERS, logRow, maskInstanceId, type LogFilterKey } from '@/lib/logs'
 import { currentMode, setThemeMode, type ThemeMode } from '@/lib/theme'
-import { afterSettingsChanged, pushDailyReport, reportError, testNotification } from '@/lib/actions'
+import { afterSettingsChanged, loadSettings, pushDailyReport, reportError, testNotification } from '@/lib/actions'
 import { toast } from '@/lib/store'
 
 type Tab = 'accounts' | 'ddns' | 'turnstile' | 'telegram' | 'bark' | 'report' | 'logs' | 'devices' | 'system'
@@ -186,7 +186,9 @@ export class SettingsModal {
 
   private settings: SettingsResponse | null = null
   private activeTab: Tab = 'accounts'
+  private openVersion = 0
 
+  private readonly nav = el('nav', { class: 'settings-tabs', 'aria-label': '设置分类' })
   private readonly content: HTMLDivElement
   private readonly footer: HTMLElement
   private readonly tabButtons = new Map<Tab, HTMLButtonElement>()
@@ -197,7 +199,7 @@ export class SettingsModal {
   private form: AccountForm = blankAccountForm()
   private formOpen = false
   private confirmDeleteId: number | null = null
-  private saving = false
+  private savingTab: Tab | null = null
   private testing: NotifyChannel | 'report' | null = null
   private paintTestButton?: () => void
 
@@ -235,7 +237,6 @@ export class SettingsModal {
     }) as HTMLButtonElement
     this.footer = el('footer', { class: 'settings-footer' }, this.saveButton)
 
-    const nav = el('nav', { class: 'settings-tabs', 'aria-label': '设置分类' })
     for (const tab of TABS) {
       const button = el('button', {
         type: 'button',
@@ -252,7 +253,7 @@ export class SettingsModal {
       }) as HTMLButtonElement
       replaceChildren(button, iconSvg(tab.icon, 17), el('span', { text: tab.label }))
       this.tabButtons.set(tab.key, button)
-      nav.append(button)
+      this.nav.append(button)
     }
 
     this.element = el(
@@ -273,7 +274,7 @@ export class SettingsModal {
           el('div', {}, eyebrow('SYSTEM PREFERENCES'), el('h2', { text: '控制台设置' })),
           iconButton({ label: '关闭', icon: icons.close, onClick: () => this.close() }),
         ),
-        nav,
+        this.nav,
         this.content,
         this.footer,
       ),
@@ -291,26 +292,50 @@ export class SettingsModal {
    * 「添加实例」按钮使用。
    * `editAccountId` 打开后直接进入指定账号的编辑表单，供卡片上的设置按钮使用。
    */
-  open(settings: SettingsResponse | null, startWithNewAccount = false, editAccountId?: number): void {
+  async open(settings: SettingsResponse | null, startWithNewAccount = false, editAccountId?: number): Promise<void> {
+    const version = ++this.openVersion
+    this.element.hidden = false
+    document.body.style.overflow = 'hidden'
+    this.removeEscListener ??= onEscape(() => this.close())
+
+    if (!settings) {
+      this.settings = null
+      this.content.inert = false
+      this.nav.hidden = true
+      this.footer.hidden = true
+      this.content.replaceChildren(subtleEmpty('正在读取设置…', icons.spinner))
+      settings = await loadSettings()
+      if (version !== this.openVersion) return
+      if (!settings) {
+        this.content.replaceChildren(el('div', { class: 'subtle-empty', role: 'alert' },
+          el('span', { text: '读取设置失败' }),
+          el('button', {
+            class: 'button button--secondary button--small',
+            type: 'button',
+            text: '重试',
+            on: { click: () => void this.open(null, startWithNewAccount, editAccountId) },
+          }),
+        ))
+        return
+      }
+    }
+
     this.settings = settings
     this.syncDrafts()
     this.activeTab = 'accounts'
-    this.formOpen = startWithNewAccount || editAccountId !== undefined
-    this.form = blankAccountForm()
-    if (editAccountId !== undefined) {
-      const target = settings?.accounts.find((a) => a.id === editAccountId)
-      if (target) this.form = formFromAccount(target)
-    }
+    const target = settings.accounts.find((account) => account.id === editAccountId)
+    this.form = target ? formFromAccount(target) : blankAccountForm()
+    this.formOpen = editAccountId === undefined ? startWithNewAccount : Boolean(target)
+    if (editAccountId !== undefined && !target) toast('该实例已不存在', 'warn')
     this.confirmDeleteId = null
-    this.element.hidden = false
-    document.body.style.overflow = 'hidden'
+    this.nav.hidden = false
     this.renderNav()
     this.renderContent()
-    this.removeEscListener = onEscape(() => this.close())
   }
 
   /** 关闭弹窗。 */
   close(): void {
+    this.openVersion++
     this.element.hidden = true
     document.body.style.overflow = ''
     this.removeEscListener?.()
@@ -544,7 +569,8 @@ export class SettingsModal {
    * 其余有配置项的标签页用「保存更改」；日志和登录设备只有即时操作，不显示浮动栏。
    */
   private paintFooter(): void {
-    if (this.activeTab === 'logs' || this.activeTab === 'devices') {
+    this.content.inert = this.savingTab === this.activeTab
+    if (this.nav.hidden || this.activeTab === 'logs' || this.activeTab === 'devices') {
       this.footer.hidden = true
       return
     }
@@ -554,7 +580,7 @@ export class SettingsModal {
     this.footer.hidden = this.activeTab === 'accounts' && !this.formOpen
 
     if (wantsForm) {
-      const busy = this.saving
+      const busy = this.savingTab !== null
       this.formSubmitButton.disabled = busy
       this.formSubmitButton.textContent = busy
         ? '保存中…'
@@ -565,7 +591,7 @@ export class SettingsModal {
       return
     }
 
-    this.paintSaving(this.saving)
+    this.paintSaving(this.savingTab !== null)
     this.footer.replaceChildren(this.saveButton)
   }
 
@@ -968,7 +994,7 @@ export class SettingsModal {
   }
 
   private async submitAccount(): Promise<void> {
-    if (this.saving) return
+    if (!this.settings || this.savingTab !== null) return
     const form = this.form
 
     if (!form.name.trim()) {
@@ -1010,7 +1036,7 @@ export class SettingsModal {
       payload.access_key_secret = form.accessKeySecret.trim()
     }
 
-    this.saving = true
+    this.savingTab = 'accounts'
     this.paintFooter()
     let changed = false
     try {
@@ -1042,16 +1068,15 @@ export class SettingsModal {
     } catch (error) {
       reportError(error, '保存失败')
     } finally {
-      // 同 runSave：先复位 saving 再重绘，否则底栏会停在「保存中…」
-      this.saving = false
-      if (changed) this.renderContent()
+      this.savingTab = null
+      if (changed && this.activeTab === 'accounts' && !this.formOpen) this.renderContent()
       this.paintFooter()
     }
   }
 
   private async deleteAccount(id: number): Promise<void> {
-    if (this.saving) return
-    this.saving = true
+    if (!this.settings || this.savingTab !== null) return
+    this.savingTab = 'accounts'
     this.paintFooter()
     let changed = false
     try {
@@ -1063,9 +1088,8 @@ export class SettingsModal {
     } catch (error) {
       reportError(error, '删除失败')
     } finally {
-      // 同 runSave：先复位 saving 再重绘，否则底栏会停在「保存中…」
-      this.saving = false
-      if (changed) this.renderContent()
+      this.savingTab = null
+      if (changed && this.activeTab === 'accounts' && !this.formOpen) this.renderContent()
       this.paintFooter()
     }
   }
@@ -1153,8 +1177,6 @@ export class SettingsModal {
   }
 
   private async saveTurnstile(): Promise<void> {
-    if (this.saving) return
-
     const payload: TurnstileUpdate = { enabled: this.turnstileDraft.enabled }
     const siteKey = this.turnstileDraft.siteKey.trim()
     if (siteKey) payload.site_key = siteKey
@@ -1240,8 +1262,6 @@ export class SettingsModal {
   }
 
   private async saveTelegram(): Promise<void> {
-    if (this.saving) return
-
     await this.runSave(
       () => api.updateTelegram(this.telegramPayload()),
       'Telegram 配置已保存',
@@ -1336,8 +1356,6 @@ export class SettingsModal {
   }
 
   private async saveBark(): Promise<void> {
-    if (this.saving) return
-
     await this.runSave(() => api.updateBark(this.barkPayload()), 'Bark 配置已保存', '保存 Bark 配置失败')
   }
 
@@ -1379,7 +1397,6 @@ export class SettingsModal {
   }
 
   private async saveReport(): Promise<void> {
-    if (this.saving) return
     if (!/^\d{1,2}:\d{2}$/.test(this.reportDraft.time.trim())) {
       toast('日报时间格式应为 HH:MM', 'warn')
       return
@@ -1660,13 +1677,15 @@ export class SettingsModal {
 
   private async saveSystem(): Promise<void> {
     // 时区与进阶配置是两个接口，顺序发送；任一失败就不写第二个
+    const timezone = this.timezoneDraft.trim()
+    const advanced = {
+      log_level: this.advancedDraft.logLevel,
+      job_lock_ttl_ms: Math.round(this.advancedDraft.jobLockMinutes * 60_000),
+    }
     await this.runSave(
       async () => {
-        await api.updateTimezone(this.timezoneDraft.trim())
-        return api.updateAdvanced({
-          log_level: this.advancedDraft.logLevel,
-          job_lock_ttl_ms: Math.round(this.advancedDraft.jobLockMinutes * 60_000),
-        })
+        await api.updateTimezone(timezone)
+        return api.updateAdvanced(advanced)
       },
       '系统设置已保存',
       '保存系统设置失败',
@@ -1688,24 +1707,24 @@ export class SettingsModal {
     successMessage: string,
     failureMessage: string,
   ): Promise<void> {
-    if (this.saving) return
-    this.saving = true
-    this.paintSaving(true)
+    if (!this.settings || this.savingTab !== null) return
     const savedTab = this.activeTab
+    const version = this.openVersion
+    this.savingTab = savedTab
+    this.paintFooter()
     let changed = false
     try {
       const settings = await action()
       toast(successMessage, 'ok')
       await afterSettingsChanged(settings)
-      this.syncDrafts(savedTab)
-      changed = true
+      if (version === this.openVersion) {
+        this.syncDrafts(savedTab)
+        changed = true
+      }
     } catch (error) {
       reportError(error, failureMessage)
     } finally {
-      this.saving = false
-      // 必须先把 saving 置回 false 再重绘：renderContent 末尾会调
-      // paintFooter()，而它按 this.saving 决定按钮是不是「保存中…」。
-      // 顺序反了就会永远卡在转圈上。
+      this.savingTab = null
       if (changed && this.activeTab === savedTab) this.renderContent()
       else this.paintFooter()
     }

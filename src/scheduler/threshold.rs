@@ -10,14 +10,14 @@ impl Scheduler {
         account: &AccountRow,
         used_gb: f64,
         pool: QuotaPool,
+        month: &str,
         fresh_instance: Option<&InstanceInfo>,
     ) -> worker::Result<bool> {
         // 手动刷新停用账号仍可读取数据，但不能顺带执行自动熔断。
         if !account.is_enabled() {
             return Ok(false);
         }
-        let billing_month = crate::models::billing_month(self.now, &self.timezone);
-        let lock_name = format!("threshold:{}:{}", account.id, billing_month);
+        let lock_name = format!("threshold:{}:{month}", account.id);
         let owner = random_hex(8).map_err(|e| worker::Error::RustError(e.to_string()))?;
         let acquired = self
             .db
@@ -28,7 +28,7 @@ impl Scheduler {
         }
 
         let result = self
-            .reconcile_threshold(account, used_gb, pool, &billing_month, fresh_instance)
+            .reconcile_threshold(account, used_gb, pool, month, fresh_instance)
             .await;
         let _ = self.db.release_lock(&lock_name, &owner).await;
         result
@@ -158,7 +158,7 @@ impl Scheduler {
         if account.action() != OverLimitAction::StopAndNotify {
             return Ok(false);
         }
-        let billing_month = crate::models::billing_month(self.now, &self.timezone);
+        let billing_month = crate::models::billing_month(now_ms());
         Ok(self
             .db
             .get_snapshot(account.id)

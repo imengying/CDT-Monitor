@@ -9,7 +9,7 @@
 #   1. 连接 GitHub：Workers & Pages → Create → Workers → Connect to Git
 #        Build command : bun run build
 #        Deploy command: bun run deploy      ← 自动建库 + 迁移 + 发布
-#        Build variable: BUN_VERSION=1.4.4
+#        Bun: Workers Builds 从仓库根目录的 package.json 读取 packageManager
 #        Node: .node-version 指定 26.13.0；已有 NODE_VERSION 变量需同步或删除
 #   2. 配运行时 Secret：Settings → Variables and Secrets
 #        MASTER_KEY      openssl rand -hex 32
@@ -22,9 +22,6 @@
 # Turnstile 默认**不启用**：不填就是不校验，登录只看用户名 + 密码。
 # 需要人机校验时到 设置 → 人机校验 填 Site Key / Secret Key 即可。
 #
-# ⚠️ 构建期变量（BUN_VERSION）与运行时变量是两处配置，别放错：
-#      Settings → Build → Build variables   → BUN_VERSION
-#      Settings → Variables and Secrets     → MASTER_KEY 等（选 Secret）
 # ============================================================================
 
 name = "cdt-monitor"

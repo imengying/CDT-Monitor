@@ -2,17 +2,14 @@
 #
 # Cloudflare Workers Builds 构建脚本
 # ============================================================================
-# Cloudflare 构建环境只有 Node，无 Rust 与 worker-build，本脚本负责
-# 安装工具链并完成构建，可重复执行（每次重建前端，Rust 使用 Cargo 的依赖缓存）。
+# 安装项目所需的构建工具并执行测试。Rust 使用 Cargo 的依赖缓存。
 #
 # 调用来源：
 #   1. Dashboard → Settings → Build → Build command
 #   2. 本地 bun run build；部署仅上传已构建产物。
 #
-# 必需构建期变量（Settings → Build → Build variables）：
-#   BUN_VERSION   Bun 版本，例如 1.4.4
-#                 Cloudflare 也会读取 package.json 的 packageManager
-#   NODE_VERSION  可省略；.node-version 固定 Node 26.13.0
+# Workers Builds 从 package.json 的 packageManager 读取 Bun 版本，
+# 从 .node-version 读取 Node 版本。
 #
 # 构建期变量仅在构建阶段可见。运行时变量 MASTER_KEY / ADMIN_USERNAME /
 # ADMIN_PASSWORD 需配置在 Settings → Variables and Secrets 并选择 Secret。
@@ -33,25 +30,15 @@ node --input-type=module -e 'import {readFileSync} from "node:fs"; const expecte
 export BUN_INSTALL="${BUN_INSTALL:-$HOME/.bun}"
 export PATH="$BUN_INSTALL/bin:$PATH"
 
-# 版本不匹配（含镜像预装旧版）时安装指定版本。
-# 不能只在「未安装」时装：构建镜像自带 Bun 1.2.5，跳过安装会让 BUN_VERSION 失效。
-installed="$(bun --version 2>/dev/null || true)"
-
-if [ -z "${BUN_VERSION:-}" ]; then
-  if [ -n "$installed" ]; then
-    # 本地开发未指定版本：用现有版本，避免每次构建都下载
-    BUN_VERSION="$installed"
-  else
-    echo "错误：未设置 BUN_VERSION，且环境中没有 Bun。" >&2
-    echo "Cloudflare 构建需在 Settings → Build → Build variables 配置 BUN_VERSION。" >&2
-    exit 1
-  fi
+required_bun="$(node -p 'const match = /^bun@(\d+\.\d+\.\d+)$/.exec(require("./package.json").packageManager); if (!match) throw Error("packageManager 需要指定精确的 Bun 版本"); match[1]')"
+if [ "$(bun --version 2>/dev/null || true)" != "$required_bun" ]; then
+  log "安装项目指定的 Bun $required_bun"
+  curl --proto '=https' --tlsv1.2 -fsSL https://bun.sh/install | bash -s "bun-v$required_bun"
+  hash -r
 fi
-
-if [ "$installed" != "$BUN_VERSION" ]; then
-  log "安装 Bun $BUN_VERSION（当前 ${installed:-未安装}）"
-  curl -fsSL https://bun.sh/install | bash -s "bun-v$BUN_VERSION"
-  export PATH="$BUN_INSTALL/bin:$PATH"
+if [ "$(bun --version)" != "$required_bun" ]; then
+  echo "错误：Bun 版本与 package.json 指定的 $required_bun 不一致" >&2
+  exit 1
 fi
 log "Bun: $(bun --version)"
 log "配置自检"

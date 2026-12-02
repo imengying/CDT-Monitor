@@ -914,10 +914,18 @@ fn parse_described_instance(
                     .unwrap_or("-")
             ))
         })?;
-    Ok(instances
+    if let Some(item) = instances
         .iter()
         .find(|item| item.get("InstanceId").and_then(Value::as_str) == Some(instance_id))
-        .map(|item| parse_instance(item, region_id)))
+    {
+        return Ok(Some(parse_instance(item, region_id)));
+    }
+    if instances.is_empty() {
+        return Ok(None);
+    }
+    Err(AliyunError::Parse(
+        "DescribeInstances 按 ID 查询返回了不匹配的实例列表".into(),
+    ))
 }
 
 /// 从上到下取出第一个非空地址。
@@ -1209,14 +1217,13 @@ pub async fn sync_account(
     }
 
     // 一个账号固定一台实例：按 ID 精确查询，命中则只保留这一台。
-    if !region_id.trim().is_empty() {
-        let Some(instance_id) = instance_filter.map(str::trim).filter(|id| !id.is_empty()) else {
-            out.warnings
-                .push("未配置实例 ID，跳过实例状态查询".to_string());
-            return out;
-        };
+    if region_id.trim().is_empty() || instance_id.is_empty() {
+        out.instances_failed = true;
+        out.warnings
+            .push("缺少地域或实例 ID，无法核实实例状态".into());
+    } else {
         match instance {
-            // 查不到通常意味着实例已被释放，保留上次快照并提示，不要把卡片清空
+            // 只有按 ID 查询成功且列表为空，才能用作实例缺失的证据。
             Ok(None) => out.warnings.push(format!(
                 "{region_id} 未找到实例 {instance_id}（可能已释放）"
             )),
@@ -1862,11 +1869,7 @@ mod tests {
         assert_eq!(instance.instance_id, "i-test");
         assert_eq!(instance.region_id, "cn-hongkong");
         assert_eq!(instance.status, "Running");
-        assert!(
-            parse_described_instance(&found, "cn-hongkong", "i-missing")
-                .unwrap()
-                .is_none()
-        );
+        assert!(parse_described_instance(&found, "cn-hongkong", "i-missing").is_err());
 
         for response in [
             serde_json::json!({}),

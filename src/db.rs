@@ -680,13 +680,13 @@ impl Db {
     }
 
     /// 实时实例查询只更新实例来源，保留流量、余额与熔断。
-    pub async fn save_live_instance(
+    pub async fn save_live_instances(
         &self,
         account_id: i64,
-        instance: &InstanceInfo,
+        instances: &[InstanceInfo],
         now: i64,
     ) -> Result<()> {
-        let json = serde_json::to_string(&[instance])
+        let json = serde_json::to_string(instances)
             .map_err(|e| worker::Error::RustError(e.to_string()))?;
         self.exec("INSERT INTO account_snapshots (account_id, instances_json, instances_updated_at, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT(account_id) DO UPDATE SET instances_json = excluded.instances_json, instances_updated_at = excluded.instances_updated_at, updated_at = excluded.updated_at",
             &[j_i64(account_id), j_text(&json), j_i64(now), j_i64(now)]).await?;

@@ -540,8 +540,8 @@ export const api = {
   },
 
   /** 一次返回小时点与天点两份，由前端切「24 小时 / 30 天」。 */
-  history(accountId: number): Promise<TrafficHistoryResponse> {
-    return request<TrafficHistoryResponse>(`/api/v1/history?account_id=${accountId}`)
+  history(accountId: number, signal?: AbortSignal): Promise<TrafficHistoryResponse> {
+    return request<TrafficHistoryResponse>(`/api/v1/history?account_id=${accountId}`, { signal })
   },
 
   logs(limit = 80, options: { accountId?: number; action?: string; q?: string } = {}): Promise<ActionLog[]> {

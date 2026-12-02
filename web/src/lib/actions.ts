@@ -13,11 +13,14 @@
 import { ApiError, api, type NotifyPreview, type SettingsResponse } from '@/api/client'
 import { store, toast } from '@/lib/store'
 
+let settingsRequest: Promise<SettingsResponse | null> | null = null
+
 /** 会话失效：清空数据和旧会话配置，再回到登录页获取最新的人机校验配置。 */
 function handleUnauthorized(notifyUser = true): void {
   const state = store.get()
   if (state.phase === 'unauthenticated') return
   if (state.phase !== 'booting' && !state.session?.authenticated) return
+  settingsRequest = null
   store.patch({
     phase: 'unauthenticated',
     session: null,
@@ -131,16 +134,23 @@ export async function loadOverview(refreshTransitional = false): Promise<void> {
 // 设置
 // ---------------------------------------------------------------------------
 
-async function loadSettings(): Promise<void> {
+/** 首屏和打开弹窗共享当前会话的请求。失败后再次调用即可重试。 */
+export function loadSettings(): Promise<SettingsResponse | null> {
+  return settingsRequest ??= fetchSettings()
+}
+
+async function fetchSettings(): Promise<SettingsResponse | null> {
+  const session = store.get().session
   try {
     const settings = await api.settings()
+    if (store.get().session !== session) return null
     store.patch({ settings })
+    return settings
   } catch (error) {
-    if (error instanceof ApiError && error.isUnauthorized) {
-      handleUnauthorized()
-      return
-    }
-    toast(error instanceof ApiError ? error.message : '加载设置失败', 'danger')
+    if (store.get().session === session) reportError(error, '加载设置失败')
+    return null
+  } finally {
+    if (store.get().session === session) settingsRequest = null
   }
 }
 

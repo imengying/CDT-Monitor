@@ -62,7 +62,7 @@ export class App {
   private settingsModal: SettingsModal | null = null
 
   private readonly accountList = new AccountList(
-    (accountId) => this.settingsModal?.open(store.get().settings, false, accountId),
+    (accountId) => this.openSettings(false, accountId),
     (account) => void this.openHistory(account),
   )
 
@@ -200,14 +200,15 @@ export class App {
 
   /** 打开某账号的历史流量弹窗。数据按需拉取，不进 store。 */
   private async openHistory(account: AccountOverview): Promise<void> {
-    if (!this.historyModal) return
-    // 先开弹窗：图表模块与数据都在并行加载，用户立刻看到反馈而不是无响应
-    this.historyModal.show(account.name)
+    const modal = this.historyModal
+    if (!modal) return
+    const signal = modal.show(account.name)
     try {
-      const data = await api.history(account.id)
-      this.historyModal.open(account.name, data)
+      const data = await api.history(account.id, signal)
+      if (!signal.aborted) modal.setData(data)
     } catch (error) {
-      this.historyModal.close()
+      if (signal.aborted) return
+      modal.close()
       reportError(error, '加载历史流量失败')
     }
   }
@@ -224,7 +225,7 @@ export class App {
     this.emptyCard = el('button', {
       class: 'empty-state',
       type: 'button',
-      on: { click: () => this.settingsModal?.open(store.get().settings, true) },
+      on: { click: () => this.openSettings(true) },
     }) as HTMLButtonElement
     replaceChildren(
       this.emptyCard,
@@ -316,9 +317,9 @@ export class App {
     this.mobileMenuButton?.setAttribute('aria-expanded', 'false')
   }
 
-  private openSettings(startWithAdd = false): void {
+  private openSettings(startWithAdd = false, editAccountId?: number): void {
     this.closeMenu()
-    this.settingsModal?.open(store.get().settings, startWithAdd)
+    void this.settingsModal?.open(store.get().settings, startWithAdd, editAccountId)
   }
 
   private updateShell(state: Readonly<AppState>): void {

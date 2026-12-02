@@ -21,7 +21,10 @@ impl Scheduler {
                 self.now,
                 i64::from(SCHEDULE_WINDOW_MINUTES) * 60_000,
             )?;
-            if last.is_some_and(|prev| prev >= at) {
+            // 同一补偿窗口只执行最近的开/关计划，同刻关机优先。
+            if last.is_some_and(|prev| prev >= at)
+                || start != automation_allowed(account, self.now, &self.timezone)
+            {
                 return None;
             }
             Some(ScheduleOccurrence {
@@ -170,10 +173,6 @@ impl Scheduler {
         let Some(ScheduleOccurrence { key, label, date }) = self.schedule_due(account, true) else {
             return Ok(());
         };
-        if account.schedule_is_advanced() && !automation_allowed(account, self.now, &self.timezone)
-        {
-            return Ok(());
-        }
         // 简单模式的开关机窗口重叠时，关机优先；即使本轮关机已去重，
         // 也不能在下一条消息里补执行旧的开机计划，把刚停止的实例拉起。
         if !account.schedule_is_advanced()

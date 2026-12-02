@@ -82,6 +82,7 @@ pub struct DnsState {
     pub pending_ip: Option<String>,
     pub zone_id: String,
     pub name: String,
+    pub missing_once: bool,
     pub alert: Option<DnsAlert>,
     pub last_error: Option<String>,
 }
@@ -121,6 +122,7 @@ impl DnsInput {
         let mut next = previous.clone();
         next.enabled = self.enabled;
         if self.enabled != previous.enabled {
+            next.state.missing_once = false;
             next.state.last_error = None;
             next.state.alert = None;
         }

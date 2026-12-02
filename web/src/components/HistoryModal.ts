@@ -113,6 +113,7 @@ export class HistoryModal {
   private readonly rangeHost: HTMLDivElement
 
   private chart: EChartsType | null = null
+  private request: AbortController | null = null
   /** 递增序号，用于丢弃过期的异步绘制结果 */
   private renderToken = 0
   private data: TrafficHistoryResponse | null = null
@@ -186,7 +187,10 @@ export class HistoryModal {
    * 点击到图表出现原本要等两件事：拉数据和下载 echarts chunk。
    * 先开弹窗能让点击立刻有反馈，后两者并行进行。
    */
-  show(name: string): void {
+  show(name: string): AbortSignal {
+    this.request?.abort()
+    this.request = new AbortController()
+    this.renderToken++
     this.title.textContent = name
     this.subtitle.textContent = ''
     this.data = null
@@ -201,18 +205,17 @@ export class HistoryModal {
 
     this.element.hidden = false
     document.body.style.overflow = 'hidden'
-    this.removeEsc = onEscape(() => this.close())
+    this.removeEsc ??= onEscape(() => this.close())
 
     // 同时开始下载图表模块，数据到时通常已就绪
     void loadECharts()
+    return this.request.signal
   }
 
-  /** 打开并展示某账号的历史数据。 */
-  open(name: string, data: TrafficHistoryResponse): void {
+  /** 填充当前窗口的数据。 */
+  setData(data: TrafficHistoryResponse): void {
     this.loadingState.hidden = true
-    this.title.textContent = name
     this.data = data
-    this.range = 'hourly'
 
     const quotaText = data.quota_gb > 0 ? `免费额度 ${data.quota_gb} GB` : ''
     const thresholdText =
@@ -222,9 +225,6 @@ export class HistoryModal {
       .join(' · ')
 
     this.renderRangeControl()
-    this.element.hidden = false
-    document.body.style.overflow = 'hidden'
-    this.removeEsc = onEscape(() => this.close())
 
     // 弹窗刚显示时容器还没尺寸，等一帧再 init
     requestAnimationFrame(() => this.render())
@@ -232,12 +232,15 @@ export class HistoryModal {
 
   /** 关闭弹窗。 */
   close(): void {
+    this.request?.abort()
+    this.request = null
     this.element.hidden = true
     document.body.style.overflow = ''
     this.removeEsc?.()
     this.removeEsc = null
     // 让正在等待 echarts 的绘制自然作废
     this.renderToken += 1
+    this.data = null
     this.chart?.dispose()
     this.chart = null
   }

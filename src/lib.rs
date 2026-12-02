@@ -709,7 +709,7 @@ async fn handle_overview(app: &AppCtx, req: &Request) -> worker::Result<Response
         }
     }
 
-    let month = crate::models::billing_month(app.now, &app.timezone);
+    let month = crate::models::billing_month(app.now);
     let overviews = accounts
         .iter()
         .map(|account| build_overview(account, snapshots.get(&account.id), &month))
@@ -772,7 +772,7 @@ async fn handle_history(app: &AppCtx, req: &Request) -> worker::Result<Response>
     let scheduler = Scheduler::with_now(&app.env, app.now).await?;
     let history = scheduler.traffic_history(account_id).await?;
 
-    let billing_month = crate::models::billing_month(app.now, &app.timezone);
+    let billing_month = crate::models::billing_month(app.now);
     let triggered = app
         .db
         .get_snapshot(account_id)
@@ -1071,6 +1071,7 @@ async fn update_account_locked(
         || existing.instance_id_opt() != Some(payload.require_instance_id()?)
     {
         // 保留旧 IP 和记录归属，下一次同步先清理旧地址。
+        dns.state.missing_once = false;
         dns.state.last_error = None;
         dns.state.alert = None;
     }

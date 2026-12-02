@@ -97,6 +97,8 @@ pub struct RefreshOutcome {
     pub success: bool,
     /// 本轮成功读取实例状态；失败时旧快照仅供展示，不能确认定时动作完成。
     pub instances_fresh: bool,
+    /// 本次按 ID 查询成功且返回空列表，与无快照或查询失败分开处理。
+    pub instance_missing: bool,
     /// 数据库或执行器故障允许队列重试；云接口已耗尽快速重试则等下一轮 Cron。
     pub retry_needed: bool,
     pub domestic_bytes: i64,
@@ -113,6 +115,7 @@ impl RefreshOutcome {
             account_name: account.name.clone(),
             success: false,
             instances_fresh: false,
+            instance_missing: false,
             retry_needed: true,
             domestic_bytes: 0,
             overseas_bytes: 0,
@@ -343,7 +346,8 @@ impl Scheduler {
                     .await?;
                 let outcome = self.refresh_account_inner(account, true).await?;
                 if outcome.instances_fresh {
-                    self.dns_reconcile_snapshot(account).await;
+                    self.dns_reconcile_snapshot(account, outcome.instance_missing)
+                        .await;
                 }
                 Ok(outcome)
             })
@@ -390,7 +394,7 @@ impl Scheduler {
                     .await?;
                 if current.is_enabled() {
                     let instance = self.refresh_instance_locked(&current).await?;
-                    self.dns_reconcile(&current, &instance).await;
+                    self.dns_reconcile(&current, Some(&instance)).await;
                 }
                 Ok(())
             })
@@ -401,21 +405,28 @@ impl Scheduler {
 
     async fn refresh_instance_locked(&self, account: &AccountRow) -> worker::Result<InstanceInfo> {
         let client = AliyunClient::from_account(account, self.account_secret(account)?);
-        let mut instance = client
-            .describe_instance(
-                &account.region_id,
-                account.instance_id_opt().unwrap_or_default(),
-            )
+        let instance_id = account
+            .instance_id_opt()
+            .filter(|_| !account.region_id.trim().is_empty())
+            .ok_or_else(|| {
+                worker::Error::RustError("缺少地域或实例 ID，无法核实实例状态".into())
+            })?;
+        let Some(mut instance) = client
+            .describe_instance(&account.region_id, instance_id)
             .await
             .map_err(|err| worker::Error::RustError(err.query_failure("实例查询")))?
-            .ok_or_else(|| {
-                worker::Error::RustError(format!(
-                    "云端找不到配置的实例（{}，地域 {}，实例 {}），请核实地域、实例 ID 和 AccessKey 所属账号",
-                    account.site().label(),
-                    account.region_id,
-                    account.instance_id_opt().unwrap_or_default()
-                ))
-            })?;
+        else {
+            self.db
+                .save_live_instances(account.id, &[], now_ms())
+                .await?;
+            self.dns_reconcile(account, None).await;
+            return Err(worker::Error::RustError(format!(
+                "云端找不到配置的实例（{}，地域 {}，实例 {}），请核实地域、实例 ID 和 AccessKey 所属账号",
+                account.site().label(),
+                account.region_id,
+                instance_id
+            )));
+        };
         instance.keep_alive = account.is_spot_keep_alive();
         if let Some(previous) = self
             .db
@@ -428,7 +439,7 @@ impl Scheduler {
             instance.public_ipv6 = instance.public_ipv6.or(previous.public_ipv6);
         }
         self.db
-            .save_live_instance(account.id, &instance, now_ms())
+            .save_live_instances(account.id, std::slice::from_ref(&instance), now_ms())
             .await?;
         Ok(instance)
     }
@@ -453,6 +464,7 @@ impl Scheduler {
                     .balance_updated_at
                     .is_none_or(|at| self.now.saturating_sub(at) >= BALANCE_REFRESH_INTERVAL_MS)
             });
+        let request_month = crate::models::billing_month(now_ms());
         let mut sync = crate::aliyun::sync_account(
             &client,
             &account.region_id,
@@ -470,12 +482,19 @@ impl Scheduler {
                     .filter(|error| error.starts_with("余额查询")),
             );
         }
-        let billing_month = crate::models::billing_month(self.now, &self.timezone);
+        let sampled_at = now_ms();
+        let billing_month = crate::models::billing_month(sampled_at);
+        if request_month != billing_month && sync.traffic.is_some() {
+            // CDT 响应没有账期，跨过月界的请求无法证明累计用量属于哪一月。
+            sync.traffic = None;
+            sync.warnings
+                .push("流量查询跨越账期，等待下一轮采集".into());
+        }
 
         let traffic_fresh = sync.traffic.is_some();
         let balance_fresh = sync.balance.is_some();
         let instances_fresh = !sync.instances_failed;
-        let sampled_at = now_ms();
+        let instance_missing = instances_fresh && sync.instances.is_empty();
         let traffic_month = if traffic_fresh {
             billing_month.clone()
         } else {
@@ -575,8 +594,8 @@ impl Scheduler {
                 traffic_fresh.then(|| {
                     (
                         used_gb,
-                        self.now,
-                        local_day_start_ms(self.now, &self.timezone),
+                        sampled_at,
+                        local_day_start_ms(sampled_at, &self.timezone),
                     )
                 }),
             )
@@ -610,6 +629,7 @@ impl Scheduler {
                     account,
                     used_gb,
                     pool,
+                    &billing_month,
                     if instances_fresh {
                         instances.first()
                     } else {
@@ -631,6 +651,7 @@ impl Scheduler {
             // 流量与实例是自动化决策所需数据，失败时不能用旧快照冒充刷新成功。
             success: traffic_fresh && instances_fresh,
             instances_fresh,
+            instance_missing,
             retry_needed: false,
             domestic_bytes,
             overseas_bytes,
@@ -763,7 +784,7 @@ impl Scheduler {
             .collect();
 
         let mut details = Vec::new();
-        let month = crate::models::billing_month(at, &self.timezone);
+        let month = crate::models::billing_month(at);
         let used_total_gb = crate::models::monthly_traffic_gb(&accounts, &snapshots, &month);
         let mut missing_traffic = 0usize;
         let mut collection_warnings = 0usize;
@@ -916,7 +937,7 @@ impl Scheduler {
         let region_id = &account.region_id;
         let instance = self.refresh_instance_locked(account).await?;
         if (start && instance.is_running()) || (!start && instance.is_stopped()) {
-            self.dns_reconcile(account, &instance).await;
+            self.dns_reconcile(account, Some(&instance)).await;
             return Ok(if start {
                 "已核实实例正在运行，无需开机"
             } else {
@@ -925,6 +946,7 @@ impl Scheduler {
             .into());
         }
         if !(instance.is_running() || instance.is_stopped()) {
+            self.dns_reconcile(account, Some(&instance)).await;
             return Err(worker::Error::RustError(
                 "实例正在过渡或状态未知，请稍后刷新重试".into(),
             ));
@@ -994,7 +1016,7 @@ impl Scheduler {
         if let Some(instance) = observed
             && ((start && instance.is_running()) || (!start && instance.is_stopped()))
         {
-            self.dns_reconcile(account, &instance).await;
+            self.dns_reconcile(account, Some(&instance)).await;
         }
 
         Ok(detail)
@@ -1207,7 +1229,8 @@ impl Scheduler {
                 .notes
                 .push(format!("{} 保活异常：{err}", account.name));
         }
-        self.dns_reconcile_snapshot(account).await;
+        self.dns_reconcile_snapshot(account, outcome.instance_missing)
+            .await;
         report
     }
 

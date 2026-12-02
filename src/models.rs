@@ -8,7 +8,7 @@
 //! * 时间与单位换算工具：全局时区、账期、百分比、字节格式化。
 //!
 //! 时区约定：`settings.timezone` 以 `UTC+8` 这类固定偏移形式保存，
-//! 本模块把它解析成分钟偏移，供账期计算、定时开关机与图表分桶使用。
+//! 本模块把它解析成分钟偏移，供定时开关机与图表分桶使用。CDT 账期固定按北京时间。
 
 use chrono::{DateTime, Datelike, FixedOffset, Timelike, Utc};
 use serde::{Deserialize, Serialize};
@@ -118,9 +118,9 @@ pub fn local_datetime(ms: i64, tz: &str) -> DateTime<FixedOffset> {
     utc.with_timezone(&fixed_offset(tz))
 }
 
-/// 账期标识 `YYYY-MM`（按本地时区）。
-pub fn billing_month(ms: i64, tz: &str) -> String {
-    let dt = local_datetime(ms, tz);
+/// 阿里云 CDT 账期按北京时间每月 1 日 00:00 切换。
+pub fn billing_month(ms: i64) -> String {
+    let dt = local_datetime(ms, "UTC+8");
     format!("{:04}-{:02}", dt.year(), dt.month())
 }
 
@@ -1851,13 +1851,11 @@ mod tests {
     }
 
     #[test]
-    fn billing_month_uses_local_midnight() {
+    fn billing_month_uses_beijing_midnight() {
         // 2026-10-31T15:59:00Z = 2026-10-31 23:59 (UTC+8)
-        assert_eq!(billing_month(1_793_462_340_000, "UTC+8"), "2026-10");
+        assert_eq!(billing_month(1_793_462_340_000), "2026-10");
         // 2026-10-31T16:00:00Z = 2026-11-01 00:00 (UTC+8) -> 新账期
-        assert_eq!(billing_month(1_793_462_400_000, "UTC+8"), "2026-11");
-        // 同一时刻在 UTC 下仍是 10 月
-        assert_eq!(billing_month(1_793_462_400_000, "UTC"), "2026-10");
+        assert_eq!(billing_month(1_793_462_400_000), "2026-11");
     }
 
     #[test]

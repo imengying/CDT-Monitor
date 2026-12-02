@@ -142,6 +142,7 @@ const monitor = { name: 'monitor',
         }
         if (instanceGate) await instanceGate
         if (state.instancesFailed) return fail()
+        if (state.instanceReleased) return Response.json({ Instances: { Instance: [] } })
         // 官方接口仅在请求扩展属性时返回主网卡 IPv6，避免只测解析器而漏测请求。
         const ipv6Sets = !state.hideInstanceIpv6 && url.searchParams.get('AdditionalAttributes.1') === 'NETWORK_PRIMARY_ENI_IP' && state.ipv6
           ? [{ Ipv6Address: state.ipv6, Primary: true }] : []
@@ -231,6 +232,17 @@ try {
   const db = await mf.getD1Database('DB')
   const worker = await mf.getWorker('monitor')
   for (const filename of (await readdir('migrations')).filter(f => f.endsWith('.sql')).sort()) {
+    if (filename === 'init_006_billing_month.sql') {
+      const december = Date.parse('2026-12-31T23:05:00+08:00')
+      const january = Date.parse('2027-01-01T00:05:00+08:00')
+      for (const [accountId, sampleAt, triggeredAt] of [[996, december, december], [997, january, december], [998, january, january]]) {
+        await db.batch([
+          db.prepare("INSERT INTO accounts (id, name, access_key_id, encrypted_access_key_secret, instance_id, created_at, updated_at) VALUES (?, 'Month fixture', 'key', 'cipher', 'i-month', 1, 1)").bind(accountId),
+          db.prepare("INSERT INTO account_snapshots (account_id, billing_month, traffic_updated_at, updated_at, threshold_triggered_month, threshold_notified_month, threshold_stop_status, threshold_limit_gb) VALUES (?, '2027-01', ?, ?, '2027-01', '2027-01', 'confirmed', 180)").bind(accountId, sampleAt, sampleAt),
+          db.prepare("INSERT INTO action_logs (account_id, action_type, detail, created_at) VALUES (?, 'threshold_triggered', '', ?)").bind(accountId, triggeredAt),
+        ])
+      }
+    }
     if (filename === 'init_003_reliability.sql') {
       await db.batch([
         db.prepare("INSERT INTO accounts (id, name, access_key_id, encrypted_access_key_secret, instance_id, traffic_threshold_gb, enabled, created_at, updated_at) VALUES (999, 'Legacy', 'legacy-key', 'preserved-ciphertext', 'i-legacy', 180, 0, 1, 1)"),
@@ -244,6 +256,13 @@ try {
     await db.batch(statements.map(s => db.prepare(s)))
   }
   const legacy = await db.prepare('SELECT * FROM account_snapshots WHERE account_id = 999').first()
+  const migrated = await db.prepare('SELECT billing_month, threshold_triggered_month, threshold_notified_month, threshold_stop_status FROM account_snapshots WHERE account_id IN (996, 997, 998) ORDER BY account_id').raw()
+  assert.deepEqual(migrated, [
+    ['2026-12', '2026-12', '2026-12', 'confirmed'],
+    ['2027-01', null, null, null],
+    ['2027-01', '2027-01', '2027-01', 'confirmed'],
+  ])
+  await db.prepare('DELETE FROM accounts WHERE id IN (996, 997, 998)').run()
   assert.equal(legacy.cdt_overseas_bytes, 123456)
   assert.equal(legacy.threshold_limit_gb, 180)
   assert.equal(legacy.traffic_updated_at, null)
@@ -1414,6 +1433,33 @@ try {
   assertSecond()
   console.log('✓ 新节点先接管原 A 记录时，旧节点的延迟停机清理保留同一条记录')
 
+  state.instanceReleased = true
+  await cronAccount(worker, dnsId)
+  assert.ok(ownRecord(), 'one empty ECS result is not enough to withdraw a record')
+  state.instanceReleased = false
+  state.status = 'Starting'
+  await lightRefresh()
+  state.instanceReleased = true
+  await dnsRefresh()
+  assert.ok(ownRecord(), 'seeing the instance again resets the confirmation, including transient states')
+  state.instancesFailed = true
+  await dnsRefresh('failed')
+  assert.ok(ownRecord(), 'a failed request does not confirm the instance has disappeared')
+  state.instancesFailed = false
+  state.dnsDeleteFailed = true
+  await cronAccount(worker, dnsId)
+  assert.ok(ownRecord(), 'failed DNS deletion keeps the published address for retry')
+  state.dnsDeleteFailed = false
+  await cronAccount(worker, dnsId)
+  assert.equal(ownRecord(), undefined)
+  assert.equal((await dnsStored()).state.published_ip, null)
+  assertSecond()
+  state.instanceReleased = false
+  state.status = 'Running'
+  await dnsRefresh()
+  assert.ok(ownRecord())
+  console.log('✓ 直接释放 ECS 后再次确认缺失才清理本机 A 记录，查询失败、临时缺失和其他节点的地址均受保护')
+
   state.dnsDeleteFailed = true
   state.status = 'Stopped'
   const attemptsBeforeRecovery = state.notifications
@@ -1702,6 +1748,39 @@ try {
   assert.equal(state.notifications, reminders + 2)
   assert.equal(await sentDate(evening.db), nextDay)
   console.log('✓ 跨年补跑 23:59 开机、关机与日报，按计划日去重和汇总，次日晚照常执行')
+
+  // 面板已到 1 月，CDT 仍在 12 月；旧用量不能提前锁住新账期。
+  await evening.db.batch([
+    evening.db.prepare("UPDATE settings SET value = 'UTC+9' WHERE key = 'timezone'"),
+    evening.db.prepare("UPDATE accounts SET schedule_start_time = NULL, schedule_stop_time = NULL, traffic_threshold_gb = 180, over_limit_action = 'stop_and_notify' WHERE id = ?").bind(id),
+  ])
+  const preRollover = await atLocalTime(previousDay + 'T23:05:00')
+  state.status = 'Running'
+  state.traffic = 190
+  await cronAccount(preRollover.worker, id)
+  const meter = database => database.prepare('SELECT billing_month, threshold_triggered_month FROM account_snapshots WHERE account_id=?').bind(id).first()
+  assert.deepEqual(await meter(preRollover.db), { billing_month: previousDay.slice(0, 7), threshold_triggered_month: previousDay.slice(0, 7) })
+  const rollover = await atLocalTime(nextDay + 'T00:05:00')
+  state.traffic = 1
+  await cronAccount(rollover.worker, id)
+  assert.deepEqual(await meter(rollover.db), { billing_month: nextDay.slice(0, 7), threshold_triggered_month: null })
+  console.log('✓ 面板使用 UTC+9 时，CDT 按北京时间跨年解除上月熔断')
+
+  await rollover.db.batch([
+    rollover.db.prepare("UPDATE settings SET value = 'UTC+8' WHERE key = 'timezone'"),
+    rollover.db.prepare("UPDATE accounts SET schedule_mode = 'advanced', schedule_stop_cron = '1 9 * * *', schedule_start_cron = '3 9 * * *', last_schedule_start_at = NULL, last_schedule_stop_at = NULL WHERE id = ?").bind(id),
+  ])
+  const morning = await atLocalTime(nextDay + 'T09:05:00')
+  state.status = 'Running'
+  const oldStops = state.stops
+  await cronAccount(morning.worker, id)
+  await cronAccount(morning.worker, id)
+  assert.equal(state.stops, oldStops, 'the earlier stop is obsolete even after the later start is marked done')
+  await morning.db.prepare("UPDATE accounts SET schedule_stop_cron = '3 9 * * *', last_schedule_start_at = NULL WHERE id = ?").bind(id).run()
+  await cronAccount(morning.worker, id)
+  assert.equal(state.stops, oldStops + 1, 'at the same instant stop takes precedence')
+  assert.equal(state.status, 'Stopped')
+  console.log('✓ 进阶 Cron 跳过已被开机计划取代的关机指令，同刻关机优先')
 } finally {
   await mf.dispose()
   await rm(testDirectory, { recursive: true, force: true })
