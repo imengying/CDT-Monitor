@@ -22,7 +22,7 @@ function ensureRoot(): HTMLDivElement {
 /** 色调 → 类名与图标。 */
 function toneOf(tone: Toast['tone']): { className: string; icon: typeof icons.check } {
   if (tone === 'danger') return { className: 'toast--error', icon: icons.alert }
-  if (tone === 'warn') return { className: 'toast--error', icon: icons.alert }
+  if (tone === 'warn') return { className: 'toast--warn', icon: icons.alert }
   return { className: 'toast--success', icon: icons.check }
 }
 

@@ -26,6 +26,7 @@ export interface Toast {
 
 export interface AppState {
   phase: Phase
+  bootError: string
   session: SessionResponse | null
 
   overview: OverviewResponse | null
@@ -42,6 +43,7 @@ export interface AppState {
 function initialState(): AppState {
   return {
     phase: 'booting',
+    bootError: '',
     session: null,
     overview: null,
     overviewLoading: false,

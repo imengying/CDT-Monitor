@@ -25,11 +25,19 @@ export interface CronInputOptions {
   onChange: (value: string) => void
 }
 
-/** Cron 表达式输入框 + 预览。 */
+const CRON_PRESETS: readonly (readonly [string, string])[] = [
+  ['每天 08:00', '0 8 * * *'],
+  ['每天 23:00', '0 23 * * *'],
+  ['工作日 09:00', '0 9 * * 1-5'],
+  ['周末 00:00', '0 0 * * 0,6'],
+]
+
+/** Cron 表达式输入框 + 预设 + 预览。 */
 export function cronInput(options: CronInputOptions): HTMLElement {
   let preview: string[] = []
+  let description = ''
   let error = ''
-  let busy = false
+  let previewSeq = 0
 
   const root = el('div', { class: 'cron-field' })
   const hint = el('div', { class: 'cron-field__hint' })
@@ -46,7 +54,7 @@ export function cronInput(options: CronInputOptions): HTMLElement {
   }) as HTMLInputElement
 
   const replaceHint = (node: HTMLElement, reserve: boolean): void => {
-    root.querySelector('.cron-field__hint')?.replaceChildren(node)
+    hint.replaceChildren(node)
     // 占位行与提示行共存时不让布局跳动
     hint.hidden = !reserve && !node.textContent
   }
@@ -57,11 +65,12 @@ export function cronInput(options: CronInputOptions): HTMLElement {
       return
     }
     if (preview.length > 0) {
+      const prefix = description && description !== input.value.trim() ? `${description} · ` : ''
       replaceHint(
         el(
           'div',
           { class: 'cron-field__preview-list' },
-          el('span', { text: `未来 ${preview.length} 次 · ${options.timezone}` }),
+          el('span', { text: `${prefix}未来 ${preview.length} 次（${options.timezone}）` }),
           ...preview.map((text) => el('time', { text })),
         ),
         true,
@@ -72,39 +81,12 @@ export function cronInput(options: CronInputOptions): HTMLElement {
     replaceHint(
       el('p', {
         class: 'field-hint',
-        text: options.value.trim()
+        text: input.value.trim()
           ? '五字段：分 时 日 月 周'
           : '留空表示不启用',
       }),
       true,
     )
-  }
-
-  const runPreview = async (): Promise<void> => {
-    const expression = input.value.trim()
-    if (!expression) {
-      preview = []
-      error = ''
-      paintHint()
-      return
-    }
-    busy = true
-    error = ''
-    previewButton.disabled = true
-    previewButton.textContent = '预览中…'
-    try {
-      const result = await api.previewCron(expression, options.timezone, 5)
-      preview = result.occurrences.map((ms) => formatLocal(ms, options.timezone))
-      error = ''
-    } catch (err) {
-      preview = []
-      error = err instanceof Error ? err.message : '表达式无法预览'
-    } finally {
-      busy = false
-      previewButton.disabled = false
-      previewButton.textContent = '预览'
-      paintHint()
-    }
   }
 
   const previewButton = el('button', {
@@ -118,9 +100,85 @@ export function cronInput(options: CronInputOptions): HTMLElement {
     },
   }) as HTMLButtonElement
 
+  const setPreviewBusy = (active: boolean): void => {
+    previewButton.disabled = active
+    previewButton.textContent = active ? '预览中…' : '预览'
+  }
+
+  const runPreview = async (): Promise<void> => {
+    const expression = input.value.trim()
+    const seq = ++previewSeq
+    if (!expression) {
+      setPreviewBusy(false)
+      preview = []
+      description = ''
+      error = ''
+      paintHint()
+      return
+    }
+    setPreviewBusy(true)
+    error = ''
+    try {
+      const result = await api.previewCron(expression, options.timezone, 5)
+      if (seq !== previewSeq) return
+      preview = result.occurrences.map((ms) => formatLocal(ms, options.timezone))
+      description = result.description
+      error = ''
+    } catch (err) {
+      if (seq !== previewSeq) return
+      preview = []
+      description = ''
+      error = err instanceof Error ? err.message : '表达式无法预览'
+    } finally {
+      if (seq === previewSeq) {
+        setPreviewBusy(false)
+        paintHint()
+      }
+    }
+  }
+
+  const presets = el(
+    'div',
+    { class: 'cron-presets', 'aria-label': '常用表达式预设' },
+    ...CRON_PRESETS.map(([label, expr]) =>
+      el('button', {
+        class: 'cron-preset',
+        type: 'button',
+        text: label,
+        on: {
+          click: () => {
+            input.value = expr
+            options.onChange(expr)
+            void runPreview()
+          },
+        },
+      }),
+    ),
+    el('button', {
+      class: 'cron-preset cron-preset--clear',
+      type: 'button',
+      text: '清空',
+      on: {
+        click: () => {
+          previewSeq++
+          setPreviewBusy(false)
+          input.value = ''
+          preview = []
+          description = ''
+          error = ''
+          options.onChange('')
+          paintHint()
+        },
+      },
+    }),
+  )
+
   input.addEventListener('input', () => {
-    // 改动后旧预览就不再对应当前表达式，先清掉
+    // 改动后旧预览就不再对应当前表达式，立即释放预览按钮状态并清空旧提示
+    previewSeq++
+    setPreviewBusy(false)
     preview = []
+    description = ''
     error = ''
     options.onChange(input.value)
     paintHint()
@@ -134,10 +192,13 @@ export function cronInput(options: CronInputOptions): HTMLElement {
 
   root.append(
     el('div', { class: 'cron-field__row' }, input, previewButton),
+    presets,
     hint,
   )
   paintHint()
-  void busy
+  if (options.value.trim()) {
+    void runPreview()
+  }
   return root
 }
 

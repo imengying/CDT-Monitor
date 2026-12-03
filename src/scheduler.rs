@@ -38,10 +38,10 @@ mod schedule;
 mod threshold;
 use crate::db::Db;
 use crate::models::{
-    AccountOverview, AccountRow, BarkConfig, DailyReportConfig, HistoryBucket, InstanceInfo,
-    NotifyChannel, OverLimitAction, QuotaPool, SnapshotRow, SnapshotUpdate, TelegramConfig,
-    build_overview, bytes_to_gb, daily_occurrence_within, human_amount, local_date,
-    local_day_start_ms, local_minutes_of_day, now_ms, parse_hhmm, setting_key, threshold_reached,
+    AccountOverview, AccountRow, BarkConfig, DailyReportConfig, InstanceInfo, NotifyChannel,
+    OverLimitAction, QuotaPool, SnapshotRow, SnapshotUpdate, TelegramConfig, build_overview,
+    bytes_to_gb, daily_occurrence_within, human_amount, local_date, local_day_start_ms,
+    local_minutes_of_day, now_ms, parse_hhmm, setting_key, threshold_reached,
 };
 use crate::notify::{
     BarkChannel, Channels, Message, NotifyLevel, NotifyOutcome, TelegramChannel, dispatch,
@@ -202,12 +202,10 @@ impl Scheduler {
     /// 读取并解密通知渠道配置。任一渠道解密失败只跳过该渠道。
     pub async fn channels(&self) -> Channels {
         let mut channels = Channels::default();
+        let settings_map = self.db.get_settings_map().await.unwrap_or_default();
 
-        let telegram: TelegramConfig = self
-            .db
-            .get_json_setting(setting_key::TELEGRAM)
-            .await
-            .unwrap_or_default();
+        let telegram: TelegramConfig =
+            Db::parse_json_from_map(&settings_map, setting_key::TELEGRAM).unwrap_or_default();
         if telegram.enabled {
             let token = telegram
                 .token_enc
@@ -228,11 +226,8 @@ impl Scheduler {
             }
         }
 
-        let bark: BarkConfig = self
-            .db
-            .get_json_setting(setting_key::BARK)
-            .await
-            .unwrap_or_default();
+        let bark: BarkConfig =
+            Db::parse_json_from_map(&settings_map, setting_key::BARK).unwrap_or_default();
         if bark.enabled {
             let device_key = bark
                 .device_key_enc
@@ -344,7 +339,7 @@ impl Scheduler {
                 self.db
                     .account_at_version(account.id, account.config_version)
                     .await?;
-                let outcome = self.refresh_account_inner(account, true).await?;
+                let outcome = self.refresh_account_inner(account, true, None).await?;
                 if outcome.instances_fresh {
                     self.dns_reconcile_snapshot(account, outcome.instance_missing)
                         .await;
@@ -357,11 +352,17 @@ impl Scheduler {
         outcome
     }
 
-    async fn refresh_locked(&self, account: &AccountRow) -> RefreshOutcome {
-        let result =
-            crate::runtime::timeout(50_000, Box::pin(self.refresh_account_inner(account, false)))
-                .await
-                .unwrap_or_else(|e| Err(worker::Error::RustError(e.into())));
+    async fn refresh_locked(
+        &self,
+        account: &AccountRow,
+        cron_scheduled_at: Option<i64>,
+    ) -> RefreshOutcome {
+        let result = crate::runtime::timeout(
+            50_000,
+            Box::pin(self.refresh_account_inner(account, false, cron_scheduled_at)),
+        )
+        .await
+        .unwrap_or_else(|e| Err(worker::Error::RustError(e.into())));
         self.refresh_outcome(account, result).await
     }
 
@@ -448,51 +449,123 @@ impl Scheduler {
         &self,
         account: &AccountRow,
         force_balance: bool,
+        cron_scheduled_at: Option<i64>,
     ) -> worker::Result<RefreshOutcome> {
         let secret = self.account_secret(account)?;
         let client = AliyunClient::from_account(account, secret);
-        if account.cloud_account_id.is_none() {
+        let mut cloud_id = account.cloud_account_id.clone();
+        if cloud_id.is_none() {
             match client.caller_account_id().await {
-                Ok(id) => self.db.set_cloud_account_id(account.id, &id).await?,
+                Ok(id) => {
+                    self.db.set_cloud_account_id(account.id, &id).await?;
+                    cloud_id = Some(id);
+                }
                 Err(err) => log_error!("账号 {} 身份核实失败：{}", account.id, err.short()),
             }
         }
         let previous = self.db.get_snapshot(account.id).await?;
-        let query_balance = force_balance
+        let previous_warnings: Vec<String> = previous
+            .as_ref()
+            .map(|s| serde_json::from_str(&s.sync_errors_json).unwrap_or_default())
+            .unwrap_or_default();
+
+        let balance_due = force_balance
             || previous.as_ref().is_none_or(|snapshot| {
                 snapshot
                     .balance_updated_at
                     .is_none_or(|at| self.now.saturating_sub(at) >= BALANCE_REFRESH_INTERVAL_MS)
             });
-        let request_month = crate::models::billing_month(now_ms());
+        // 同主账号下的多台实例共享全局余额；巡检（非手动强刷）优先复用同账号近期已采回的余额。
+        let reused_balance = if !force_balance
+            && balance_due
+            && let Some(ref cid) = cloud_id
+        {
+            let prev_balance_at = previous.as_ref().and_then(|s| s.balance_updated_at);
+            self.db
+                .get_sibling_fresh_balance(
+                    account.id,
+                    cid,
+                    self.now.saturating_sub(BALANCE_REFRESH_INTERVAL_MS),
+                )
+                .await?
+                .filter(|&(.., cached_at)| {
+                    prev_balance_at.is_none_or(|prev_at| cached_at >= prev_at)
+                })
+        } else {
+            None
+        };
+        let query_balance = balance_due && reused_balance.is_none();
+
+        let request_started_at = now_ms();
+        let request_month = crate::models::billing_month(request_started_at);
+        // 同轮巡检可复用同主账号的采样，提交快照时再核实采样仍然有效。
+        let reused_traffic =
+            if let (Some(cid), Some(sched_at)) = (cloud_id.as_deref(), cron_scheduled_at) {
+                self.db
+                    .get_cloud_cron_traffic(cid, sched_at, &request_month)
+                    .await?
+            } else {
+                None
+            };
+        let query_traffic = reused_traffic.is_none();
+
         let mut sync = crate::aliyun::sync_account(
             &client,
             &account.region_id,
             account.instance_id_opt(),
+            query_traffic,
             query_balance,
         )
         .await;
-        // 跳过查询不代表上次的余额异常已恢复；保留提示直到下次实际查询。
-        if !query_balance && let Some(snapshot) = &previous {
-            let errors: Vec<String> =
-                serde_json::from_str(&snapshot.sync_errors_json).unwrap_or_default();
+        let sampled_at = now_ms();
+        let traffic_sampled_at = reused_traffic.as_ref().map_or(sampled_at, |s| s.sampled_at);
+        if let Some(sample) = &reused_traffic {
+            sync.traffic = Some(crate::aliyun::CdtTraffic {
+                domestic_bytes: sample.domestic_bytes,
+                overseas_bytes: sample.overseas_bytes,
+            });
+        }
+        // 跳过查询且未复用同账号新余额时，保留上次的余额异常提示直到下次实际查询。
+        if !query_balance && reused_balance.is_none() {
             sync.warnings.extend(
-                errors
-                    .into_iter()
-                    .filter(|error| error.starts_with("余额查询")),
+                previous_warnings
+                    .iter()
+                    .filter(|error| error.starts_with("余额查询"))
+                    .cloned(),
             );
         }
-        let sampled_at = now_ms();
         let billing_month = crate::models::billing_month(sampled_at);
         if request_month != billing_month && sync.traffic.is_some() {
             // CDT 响应没有账期，跨过月界的请求无法证明累计用量属于哪一月。
             sync.traffic = None;
             sync.warnings
                 .push("流量查询跨越账期，等待下一轮采集".into());
+        } else if query_traffic
+            && let (Some(traffic), Some(cid)) = (sync.traffic.as_ref(), cloud_id.as_deref())
+        {
+            if let Some(sched_at) = cron_scheduled_at {
+                let _ = self
+                    .db
+                    .set_cloud_cron_traffic(
+                        cid,
+                        sched_at,
+                        &billing_month,
+                        traffic.domestic_bytes,
+                        traffic.overseas_bytes,
+                        request_started_at,
+                        traffic_sampled_at,
+                    )
+                    .await;
+            } else {
+                let _ = self
+                    .db
+                    .invalidate_older_cloud_cron_traffic(cid, traffic_sampled_at)
+                    .await;
+            }
         }
 
         let traffic_fresh = sync.traffic.is_some();
-        let balance_fresh = sync.balance.is_some();
+        let balance_fresh = sync.balance.is_some() || reused_balance.is_some();
         let instances_fresh = !sync.instances_failed;
         let instance_missing = instances_fresh && sync.instances.is_empty();
         let traffic_month = if traffic_fresh {
@@ -530,22 +603,27 @@ impl Scheduler {
         };
 
         // 余额同理：沿用旧值，避免余额接口抖动导致界面金额闪成 "-"。
-        let (balance_amount, balance_currency, balance_cash, balance_credit) =
+        let (balance_amount, balance_currency, balance_cash, balance_credit, balance_updated_at) =
             match sync.balance.as_ref() {
                 Some(balance) => (
                     Some(balance.amount),
                     balance.currency.clone(),
                     balance.cash,
                     balance.credit,
+                    Some(sampled_at),
                 ),
-                None => match previous.as_ref() {
-                    Some(snapshot) => (
-                        snapshot.balance_amount,
-                        snapshot.balance_currency.clone(),
-                        snapshot.balance_cash,
-                        snapshot.balance_credit,
-                    ),
-                    None => (None, None, None, None),
+                None => match reused_balance {
+                    Some((amt, cur, cash, credit, at)) => (Some(amt), cur, cash, credit, Some(at)),
+                    None => match previous.as_ref() {
+                        Some(snapshot) => (
+                            snapshot.balance_amount,
+                            snapshot.balance_currency.clone(),
+                            snapshot.balance_cash,
+                            snapshot.balance_credit,
+                            snapshot.balance_updated_at,
+                        ),
+                        None => (None, None, None, None, None),
+                    },
                 },
             };
 
@@ -557,7 +635,8 @@ impl Scheduler {
             QuotaPool::Overseas => overseas_bytes,
         });
 
-        self.db
+        let updated = self
+            .db
             .upsert_snapshot(
                 &SnapshotUpdate {
                     account_id: account.id,
@@ -575,15 +654,11 @@ impl Scheduler {
                         previous.as_ref().map(|s| s.updated_at).unwrap_or(0)
                     },
                     traffic_updated_at: if traffic_fresh {
-                        Some(sampled_at)
+                        Some(traffic_sampled_at)
                     } else {
                         previous.as_ref().and_then(|s| s.traffic_updated_at)
                     },
-                    balance_updated_at: if balance_fresh {
-                        Some(sampled_at)
-                    } else {
-                        previous.as_ref().and_then(|s| s.balance_updated_at)
-                    },
+                    balance_updated_at,
                     instances_updated_at: if instances_fresh {
                         Some(sampled_at)
                     } else {
@@ -594,12 +669,18 @@ impl Scheduler {
                 traffic_fresh.then(|| {
                     (
                         used_gb,
-                        sampled_at,
-                        local_day_start_ms(sampled_at, &self.timezone),
+                        traffic_sampled_at,
+                        local_day_start_ms(traffic_sampled_at, &self.timezone),
                     )
                 }),
+                reused_traffic.as_ref().filter(|_| traffic_fresh),
             )
             .await?;
+        if !updated {
+            return Err(worker::Error::RustError(
+                "共享流量采样在采集期间已更新，稍后重试".into(),
+            ));
+        }
 
         let already_triggered = previous
             .as_ref()
@@ -639,11 +720,14 @@ impl Scheduler {
                 .await?;
         }
 
+        // 自动巡检下持续相同的采集告警只记录首次，避免每 5 分钟重复刷屏；手动刷新始终记录。
         for warning in &sync.warnings {
-            let _ = self
-                .db
-                .add_log(Some(account.id), "refresh_warning", None, warning, now_ms())
-                .await;
+            if force_balance || !previous_warnings.contains(warning) {
+                let _ = self
+                    .db
+                    .add_log(Some(account.id), "refresh_warning", None, warning, now_ms())
+                    .await;
+            }
         }
 
         Ok(RefreshOutcome {
@@ -774,11 +858,8 @@ impl Scheduler {
 
     /// 组装日报消息。
     async fn build_daily_report(&self, tz: &str, at: i64) -> worker::Result<Message> {
-        let accounts = self.db.list_accounts(true).await?;
-        let snapshots: HashMap<i64, SnapshotRow> = self
-            .db
-            .list_snapshots()
-            .await?
+        let (accounts, snapshot_rows) = self.db.accounts_and_snapshots(true).await?;
+        let snapshots: HashMap<i64, SnapshotRow> = snapshot_rows
             .into_iter()
             .map(|snapshot| (snapshot.account_id, snapshot))
             .collect();
@@ -1138,7 +1219,11 @@ impl Scheduler {
     // -----------------------------------------------------------------------
 
     /// 一个队列消息只巡检一个账号，独享该次 Worker 的 D1 调用额度。
-    pub async fn run_account_cron(&self, account: &AccountRow) -> CronReport {
+    pub async fn run_account_cron_at(
+        &self,
+        account: &AccountRow,
+        scheduled_at: Option<i64>,
+    ) -> CronReport {
         if !account.is_enabled() {
             return CronReport::default();
         }
@@ -1148,7 +1233,7 @@ impl Scheduler {
                 self.db
                     .account_at_version(account.id, account.config_version)
                     .await?;
-                Ok(self.run_account_cron_locked(account).await)
+                Ok(self.run_account_cron_locked(account, scheduled_at).await)
             })
             .await
         {
@@ -1167,12 +1252,16 @@ impl Scheduler {
         report
     }
 
-    async fn run_account_cron_locked(&self, account: &AccountRow) -> CronReport {
+    async fn run_account_cron_locked(
+        &self,
+        account: &AccountRow,
+        scheduled_at: Option<i64>,
+    ) -> CronReport {
         let mut report = CronReport {
             accounts_total: 1,
             ..CronReport::default()
         };
-        let outcome = self.refresh_locked(account).await;
+        let outcome = self.refresh_locked(account, scheduled_at).await;
         if outcome.success {
             report.accounts_refreshed += 1;
         } else {
@@ -1250,11 +1339,8 @@ impl Scheduler {
 
     /// 在 Cron 派发端运行，队列积压时仍可发现采集停滞。
     pub async fn check_collection_health(&self) -> worker::Result<()> {
-        let accounts = self.db.list_accounts(true).await?;
-        let snapshots: HashMap<_, _> = self
-            .db
-            .list_snapshots()
-            .await?
+        let (accounts, snapshot_rows) = self.db.accounts_and_snapshots(true).await?;
+        let snapshots: HashMap<_, _> = snapshot_rows
             .into_iter()
             .map(|s| (s.account_id, s))
             .collect();
@@ -1313,15 +1399,15 @@ impl Scheduler {
             return Ok(());
         }
         let result = crate::runtime::timeout(85_000, async {
-            self.db.purge_login_attempts(now).await?;
-            self.db.purge_locks(now).await?;
-            self.db.purge_sessions(now).await?;
             let day = 24 * 60 * 60 * 1000i64;
             self.db
-                .purge_history(now - HISTORY_RETENTION_DAYS * day)
+                .run_housekeeping_deletes(
+                    now,
+                    now - HISTORY_RETENTION_DAYS * day,
+                    now - LOG_RETENTION_DAYS * day,
+                    now - JOB_RETENTION_DAYS * day,
+                )
                 .await?;
-            self.db.purge_logs(now - LOG_RETENTION_DAYS * day).await?;
-            self.db.purge_jobs(now - JOB_RETENTION_DAYS * day).await?;
             self.db
                 .complete_task("housekeeping", &owner, now_ms() + day)
                 .await
@@ -1332,27 +1418,6 @@ impl Scheduler {
             let _ = self.db.release_lock("housekeeping", &owner).await;
         }
         result
-    }
-
-    // -----------------------------------------------------------------------
-    // 供路由层复用的查询
-    // -----------------------------------------------------------------------
-
-    /// 流量历史：小时点与天点各取最近一批。
-    pub async fn traffic_history(
-        &self,
-        account_id: i64,
-    ) -> worker::Result<crate::models::TrafficHistory> {
-        Ok(crate::models::TrafficHistory {
-            hourly: self
-                .db
-                .traffic_history(account_id, HistoryBucket::Hour)
-                .await?,
-            daily: self
-                .db
-                .traffic_history(account_id, HistoryBucket::Day)
-                .await?,
-        })
     }
 }
 

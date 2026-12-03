@@ -15,11 +15,11 @@
 
 import { api, type AccountOverview } from '@/api/client'
 import type { AppState } from '@/lib/store'
-import { clearToasts, store } from '@/lib/store'
+import { clearToasts, store, toast } from '@/lib/store'
 import { brandLockup, el, iconButton, iconSvg, replaceChildren } from '@/lib/dom'
 import { icons, type IconNode } from '@/lib/icons'
 import { bootstrap, loadOverview, logout, refreshAll, reportError } from '@/lib/actions'
-import { currentTheme, toggleTheme } from '@/lib/theme'
+import { currentTheme, THEME_EVENT, toggleTheme } from '@/lib/theme'
 import { AccountList } from '@/components/AccountCard'
 import { HistoryModal } from '@/components/HistoryModal'
 import { LoginModal } from '@/components/LoginModal'
@@ -35,21 +35,31 @@ const OVERVIEW_POLL_MS = 60_000
  * 图标按当前生效主题画：浅色时显示月亮（点了变深），深色时显示太阳。
  * 「跟随系统」仍只能在设置页里选，这里只做浅/深来回切。
  */
-function themeButton(): HTMLButtonElement {
+function themeButton(onActivated?: () => void): { button: HTMLButtonElement; dispose: () => void } {
+  const paint = (theme = currentTheme()): void => {
+    const icon = button.querySelector('svg')
+    if (icon) icon.replaceWith(iconSvg(theme === 'dark' ? icons.sun : icons.moon, 18))
+    const tip = theme === 'dark' ? '切换到浅色' : '切换到深色'
+    button.dataset.tip = tip
+    button.setAttribute('aria-label', tip)
+  }
+
   const button = iconButton({
     label: '切换主题',
     icon: currentTheme() === 'dark' ? icons.sun : icons.moon,
     onClick: () => {
-      const next = toggleTheme()
-      const icon = button.querySelector('svg')
-      if (icon) icon.replaceWith(iconSvg(next === 'dark' ? icons.sun : icons.moon, 18))
-      button.dataset.tip = next === 'dark' ? '切换到浅色' : '切换到深色'
-      button.setAttribute('aria-label', button.dataset.tip)
+      onActivated?.()
+      paint(toggleTheme())
     },
   })
-  button.dataset.tip = currentTheme() === 'dark' ? '切换到浅色' : '切换到深色'
-  button.setAttribute('aria-label', button.dataset.tip)
-  return button
+  paint()
+
+  const sync = (): void => paint()
+  window.addEventListener(THEME_EVENT, sync)
+  return {
+    button,
+    dispose: () => window.removeEventListener(THEME_EVENT, sync),
+  }
 }
 
 /** 控制台外壳。 */
@@ -70,7 +80,11 @@ export class App {
   private metricStrip: HTMLElement | null = null
   private emptyCard: HTMLButtonElement | null = null
   private refreshButton: HTMLButtonElement | null = null
+  private logoutButton: HTMLButtonElement | null = null
   private mobileMenuButton: HTMLButtonElement | null = null
+  private disposeThemeButton: (() => void) | null = null
+  private disposeMenuListeners: (() => void) | null = null
+  private logoutConfirmTimer: number | null = null
   private menuOpen = false
 
   private pollTimer: number | null = null
@@ -145,6 +159,8 @@ export class App {
     if (state.phase !== this.lastPhase) {
       this.lastPhase = state.phase
       this.switchPhase(state)
+    } else if (state.phase === 'booting') {
+      this.renderBooting(state)
     } else if (state.phase === 'ready') {
       this.updateShell(state)
     }
@@ -161,7 +177,7 @@ export class App {
     this.teardownShell()
 
     if (state.phase === 'booting') {
-      this.renderBooting()
+      this.renderBooting(state)
       return
     }
     if (state.phase === 'unauthenticated') {
@@ -176,12 +192,40 @@ export class App {
   // 启动中 / 登录
   // -------------------------------------------------------------------------
 
-  private renderBooting(): void {
+  private renderBooting(state: Readonly<AppState>): void {
+    if (state.bootError) {
+      replaceChildren(
+        this.root,
+        el(
+          'div',
+          { class: 'center-stage center-stage--error' },
+          brandLockup(true),
+          el(
+            'div',
+            { class: 'glass-card boot-error-card', role: 'alert' },
+            el(
+              'div',
+              { class: 'boot-error-card__body' },
+              iconSvg(icons.alert, 18),
+              el('span', { text: state.bootError }),
+            ),
+            el('button', {
+              class: 'button button--primary button--small',
+              type: 'button',
+              text: '重新连接',
+              on: { click: () => void bootstrap() },
+            }),
+          ),
+        ),
+      )
+      return
+    }
+
     replaceChildren(
       this.root,
       el(
         'div',
-        { class: 'center-stage' },
+        { class: 'center-stage center-stage--loading' },
         brandLockup(true),
         iconSvg(icons.spinner, 26, 'loading-glyph spin'),
       ),
@@ -265,24 +309,32 @@ export class App {
     this.refreshButton = iconButton({
       label: '强制刷新全部实例',
       icon: icons.refresh,
-      onClick: () => void refreshAll(),
+      onClick: () => {
+        this.closeMenu()
+        void refreshAll()
+      },
+    })
+
+    const themeControl = themeButton(() => this.closeMenu())
+    this.disposeThemeButton = themeControl.dispose
+
+    this.logoutButton = iconButton({
+      label: '退出登录',
+      icon: icons.logout,
+      onClick: () => this.handleLogoutClick(),
     })
 
     const actions = el(
       'div',
       { class: 'topbar-actions', id: 'dashboard-actions' },
       this.refreshButton,
-      themeButton(),
+      themeControl.button,
       iconButton({
         label: '设置',
         icon: icons.settings,
         onClick: () => this.openSettings(),
       }),
-      iconButton({
-        label: '退出登录',
-        icon: icons.logout,
-        onClick: () => void logout(),
-      }),
+      this.logoutButton,
     )
 
     this.mobileMenuButton = iconButton({
@@ -291,14 +343,61 @@ export class App {
       className: 'mobile-menu',
       onClick: () => this.toggleMenu(),
     })
+    this.mobileMenuButton.setAttribute('aria-expanded', 'false')
+    this.mobileMenuButton.setAttribute('aria-controls', 'dashboard-actions')
 
-    return el(
+    const header = el(
       'header',
       { class: 'topbar' },
       brandLockup(),
       actions,
       this.mobileMenuButton,
     )
+
+    const onDocPointerDown = (event: PointerEvent): void => {
+      if (!this.menuOpen) return
+      if (event.target instanceof Node && header.contains(event.target)) return
+      this.closeMenu()
+    }
+    const onDocKeyDown = (event: KeyboardEvent): void => {
+      if (event.key === 'Escape' && this.menuOpen) this.closeMenu()
+    }
+    document.addEventListener('pointerdown', onDocPointerDown)
+    document.addEventListener('keydown', onDocKeyDown)
+    this.disposeMenuListeners = () => {
+      document.removeEventListener('pointerdown', onDocPointerDown)
+      document.removeEventListener('keydown', onDocKeyDown)
+    }
+
+    return header
+  }
+
+  private resetLogoutConfirm(): void {
+    if (this.logoutConfirmTimer !== null) {
+      window.clearTimeout(this.logoutConfirmTimer)
+      this.logoutConfirmTimer = null
+    }
+    if (!this.logoutButton) return
+    this.logoutButton.classList.remove('icon-button--danger', 'is-armed')
+    this.logoutButton.dataset.tip = '退出登录'
+    this.logoutButton.setAttribute('aria-label', '退出登录')
+  }
+
+  private handleLogoutClick(): void {
+    if (this.logoutConfirmTimer !== null) {
+      this.resetLogoutConfirm()
+      this.closeMenu()
+      void logout()
+      return
+    }
+    if (!this.logoutButton) return
+    this.logoutButton.classList.add('icon-button--danger', 'is-armed')
+    this.logoutButton.dataset.tip = '再次点击退出登录'
+    this.logoutButton.setAttribute('aria-label', '再次点击退出登录')
+    if (window.matchMedia('(hover: none)').matches) {
+      toast('再次点击以确认退出登录', 'warn', 2800)
+    }
+    this.logoutConfirmTimer = window.setTimeout(() => this.resetLogoutConfirm(), 3200)
   }
 
   private toggleMenu(): void {
@@ -330,8 +429,9 @@ export class App {
       this.refreshButton.disabled = state.refreshingAll || state.overviewLoading
     }
 
+    const initialLoading = overview === null && state.overviewLoading
     this.renderErrorBanner(state)
-    this.renderMetrics(accounts, overview?.total_traffic_gb ?? 0)
+    this.renderMetrics(accounts, overview?.total_traffic_gb ?? 0, initialLoading)
     this.renderEmptyState(state, accounts)
     this.accountList.render(accounts)
   }
@@ -361,7 +461,7 @@ export class App {
   }
 
   /** 四格汇总。 */
-  private renderMetrics(accounts: AccountOverview[], totalUsedGb: number): void {
+  private renderMetrics(accounts: AccountOverview[], totalUsedGb: number, loading = false): void {
     if (!this.metricStrip) return
 
     let running = 0
@@ -392,7 +492,7 @@ export class App {
             'strong',
             {},
             options.value,
-            el('small', { text: options.suffix }),
+            options.suffix ? el('small', { text: options.suffix }) : null,
           ),
         ),
       )
@@ -402,29 +502,29 @@ export class App {
       metric({
         icon: icons.server,
         label: '实例总数',
-        value: String(accounts.length),
-        suffix: '台',
+        value: loading ? '—' : String(accounts.length),
+        suffix: loading ? '' : '台',
         tone: 'blue',
       }),
       metric({
         icon: icons.activity,
         label: '运行中',
-        value: String(running),
-        suffix: '台',
+        value: loading ? '—' : String(running),
+        suffix: loading ? '' : '台',
         tone: 'green',
       }),
       metric({
         icon: icons.chart,
         label: '累计流量',
-        value: totalUsedGb.toFixed(1),
-        suffix: 'GB',
+        value: loading ? '—' : totalUsedGb.toFixed(1),
+        suffix: loading ? '' : 'GB',
         tone: 'cyan',
       }),
       metric({
         icon: icons.alert,
         label: '阈值告警',
-        value: String(triggered),
-        suffix: '项',
+        value: loading ? '—' : String(triggered),
+        suffix: loading ? '' : '项',
         tone: triggered > 0 ? 'red' : 'amber',
       }),
     )
@@ -448,6 +548,11 @@ export class App {
   // -------------------------------------------------------------------------
 
   private teardownShell(): void {
+    this.resetLogoutConfirm()
+    this.disposeThemeButton?.()
+    this.disposeThemeButton = null
+    this.disposeMenuListeners?.()
+    this.disposeMenuListeners = null
     this.historyModal?.dispose()
     this.historyModal = null
     this.settingsModal?.close()
@@ -457,6 +562,7 @@ export class App {
     this.metricStrip = null
     this.emptyCard = null
     this.refreshButton = null
+    this.logoutButton = null
     this.mobileMenuButton = null
     this.menuOpen = false
     clearToasts()

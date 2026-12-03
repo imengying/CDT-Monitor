@@ -504,16 +504,6 @@ pub enum NotifyChannel {
     Bark,
 }
 
-/// 流量历史图表的时间粒度。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum HistoryBucket {
-    Hour,
-    Day,
-}
-
-impl HistoryBucket {}
-
 // ===========================================================================
 // D1 实体行
 // ===========================================================================
@@ -802,6 +792,8 @@ pub struct TrafficSample {
     pub recorded_at: i64,
     /// 当月累计流量（GB）。
     pub traffic_gb: f64,
+    /// 采样所属的 CDT 账期。无法确定账期的存量日桶不能参与增量计算。
+    pub billing_month: Option<String>,
 }
 
 /// 历史流量的两种粒度。
@@ -1130,6 +1122,9 @@ pub struct SessionResponse {
     /// Cookie 的过期时间（毫秒），未认证时为 `None`。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<i64>,
+    /// 首屏启动（`?bootstrap=1`）且已认证时顺带返回概览，省去额外一轮请求。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub overview: Option<OverviewResponse>,
 }
 
 /// 202 Accepted 响应体：前端据此轮询 `/api/v1/jobs/{job_id}`。
@@ -1344,6 +1339,7 @@ impl AccountInput {
 /// 首页账号卡片 + 实例列表。
 #[derive(Debug, Clone, Serialize)]
 pub struct AccountOverview {
+    pub dns: crate::dns::DnsDto,
     pub id: i64,
     pub name: String,
     pub site_type: SiteType,
@@ -1361,6 +1357,9 @@ pub struct AccountOverview {
     pub stop_mode: StopMode,
     pub schedule_start_time: Option<String>,
     pub schedule_stop_time: Option<String>,
+    pub schedule_mode: String,
+    pub schedule_start_cron: Option<String>,
+    pub schedule_stop_cron: Option<String>,
     pub spot_keep_alive: bool,
     pub enabled: bool,
     pub balance_amount: Option<f64>,
@@ -1693,6 +1692,7 @@ pub fn build_overview(
     let used_gb = bytes_to_gb(used_bytes);
 
     AccountOverview {
+        dns: crate::dns::DnsSettings::from_account(account).dto(),
         id: account.id,
         name: account.name.clone(),
         site_type: account.site(),
@@ -1707,6 +1707,13 @@ pub fn build_overview(
         stop_mode: account.stop_mode(),
         schedule_start_time: account.schedule_start_time.clone(),
         schedule_stop_time: account.schedule_stop_time.clone(),
+        schedule_mode: if account.schedule_is_advanced() {
+            "advanced".to_string()
+        } else {
+            "simple".to_string()
+        },
+        schedule_start_cron: account.schedule_start_cron.clone(),
+        schedule_stop_cron: account.schedule_stop_cron.clone(),
         spot_keep_alive: account.is_spot_keep_alive(),
         enabled: account.is_enabled(),
         balance_amount,

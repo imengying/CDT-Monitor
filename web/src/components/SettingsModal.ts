@@ -42,7 +42,9 @@ import {
   iconButton,
   iconSvg,
   inputShell,
+  linkLabelToControl,
   onEscape,
+  passwordToggleButton,
   replaceChildren,
   segmented,
   subtleEmpty,
@@ -195,13 +197,17 @@ export class SettingsModal {
   private readonly saveButton: HTMLButtonElement
   /** 实例表单的「创建 / 保存修改」，与 saveButton 共用同一个悬浮栏 */
   private readonly formSubmitButton: HTMLButtonElement
+  private readonly closeButton: HTMLButtonElement
 
   private form: AccountForm = blankAccountForm()
+  private initialFormSnapshot = JSON.stringify(blankAccountForm())
   private formOpen = false
   private confirmDeleteId: number | null = null
   private savingTab: Tab | null = null
   private testing: NotifyChannel | 'report' | null = null
   private paintTestButton?: () => void
+  private previousFocus: HTMLElement | null = null
+  private clearLogSearchTimer: (() => void) | null = null
 
   private ddnsDraft = { zoneId: '', name: '', token: '' }
   private turnstileDraft = { enabled: false, siteKey: '', secretKey: '' }
@@ -236,6 +242,7 @@ export class SettingsModal {
       on: { click: () => void this.submitAccount() },
     }) as HTMLButtonElement
     this.footer = el('footer', { class: 'settings-footer' }, this.saveButton)
+    this.closeButton = iconButton({ label: '关闭', icon: icons.close, onClick: () => this.requestClose() })
 
     for (const tab of TABS) {
       const button = el('button', {
@@ -259,7 +266,7 @@ export class SettingsModal {
     this.element = el(
       'div',
       { class: 'modal-layer', hidden: true },
-      el('div', { class: 'modal-scrim', on: { click: () => this.close() } }),
+      el('div', { class: 'modal-scrim', on: { click: () => this.requestClose() } }),
       el(
         'section',
         {
@@ -272,7 +279,7 @@ export class SettingsModal {
           'header',
           {},
           el('div', {}, eyebrow('SYSTEM PREFERENCES'), el('h2', { text: '控制台设置' })),
-          iconButton({ label: '关闭', icon: icons.close, onClick: () => this.close() }),
+          this.closeButton,
         ),
         this.nav,
         this.content,
@@ -294,9 +301,13 @@ export class SettingsModal {
    */
   async open(settings: SettingsResponse | null, startWithNewAccount = false, editAccountId?: number): Promise<void> {
     const version = ++this.openVersion
+    if (this.element.hidden) {
+      this.previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null
+    }
     this.element.hidden = false
     document.body.style.overflow = 'hidden'
-    this.removeEscListener ??= onEscape(() => this.close())
+    this.removeEscListener ??= onEscape(() => this.requestClose())
+    this.closeButton.focus({ preventScroll: true })
 
     if (!settings) {
       this.settings = null
@@ -325,6 +336,7 @@ export class SettingsModal {
     this.activeTab = 'accounts'
     const target = settings.accounts.find((account) => account.id === editAccountId)
     this.form = target ? formFromAccount(target) : blankAccountForm()
+    this.initialFormSnapshot = JSON.stringify(this.form)
     this.formOpen = editAccountId === undefined ? startWithNewAccount : Boolean(target)
     if (editAccountId !== undefined && !target) toast('该实例已不存在', 'warn')
     this.confirmDeleteId = null
@@ -333,13 +345,80 @@ export class SettingsModal {
     this.renderContent()
   }
 
+  /** 用户主动关闭弹窗（存在未保存草稿时先询问）。 */
+  private requestClose(): void {
+    if (this.savingTab !== null) return
+    if (this.hasUnsavedChanges() && !window.confirm('当前有未保存的更改，确定放弃并关闭吗？')) {
+      return
+    }
+    this.close()
+  }
+
+  /** 判断是否存在尚未保存的表单草稿。 */
+  private hasUnsavedChanges(): boolean {
+    const settings = this.settings
+    if (!settings) return false
+    if (this.formOpen && JSON.stringify(this.form) !== this.initialFormSnapshot) return true
+    if (
+      this.ddnsDraft.zoneId !== settings.ddns.zone_id ||
+      this.ddnsDraft.name !== settings.ddns.name ||
+      this.ddnsDraft.token.trim() !== ''
+    ) {
+      return true
+    }
+    if (
+      this.turnstileDraft.enabled !== settings.turnstile.enabled ||
+      this.turnstileDraft.siteKey.trim() !== '' ||
+      this.turnstileDraft.secretKey.trim() !== ''
+    ) {
+      return true
+    }
+    if (
+      this.telegramDraft.enabled !== settings.telegram.enabled ||
+      this.telegramDraft.chatId.trim() !== '' ||
+      this.telegramDraft.token.trim() !== ''
+    ) {
+      return true
+    }
+    if (
+      this.barkDraft.enabled !== settings.bark.enabled ||
+      this.barkDraft.serverUrl !== settings.bark.server_url ||
+      this.barkDraft.deviceKey.trim() !== '' ||
+      this.barkDraft.normalLevel !== settings.bark.normal_level ||
+      this.barkDraft.alertLevel !== settings.bark.alert_level
+    ) {
+      return true
+    }
+    if (
+      this.reportDraft.enabled !== settings.daily_report.enabled ||
+      this.reportDraft.time !== settings.daily_report.time
+    ) {
+      return true
+    }
+    if (
+      this.timezoneDraft !== settings.timezone ||
+      this.advancedDraft.logLevel !== settings.advanced.log_level ||
+      this.advancedDraft.jobLockMinutes !== Math.round(settings.advanced.job_lock_ttl_ms / 60_000)
+    ) {
+      return true
+    }
+    return false
+  }
+
   /** 关闭弹窗。 */
   close(): void {
+    const wasOpen = !this.element.hidden
     this.openVersion++
+    this.clearLogSearchTimer?.()
+    this.clearLogSearchTimer = null
     this.element.hidden = true
     document.body.style.overflow = ''
     this.removeEscListener?.()
     this.removeEscListener = null
+    if (wasOpen && this.previousFocus?.isConnected) {
+      this.previousFocus.focus({ preventScroll: true })
+    }
+    this.previousFocus = null
   }
 
   /**
@@ -460,7 +539,47 @@ export class SettingsModal {
       onInput(current)
     })
 
-    return inputShell({ icon: options.icon, input, suffix: options.suffix })
+    const trailing = options.type === 'password' ? passwordToggleButton(input) : null
+    return inputShell({ icon: options.icon, input, suffix: options.suffix, trailing })
+  }
+
+  /** 时间选择输入（HH:MM）。支持可选清空。 */
+  private timeLine(
+    initial: string,
+    onInput: (value: string) => void,
+    options: { clearable?: boolean } = {},
+  ): HTMLElement {
+    const input = textInput({
+      type: 'time',
+      value: initial,
+      step: '60',
+    })
+    let clearBtn: HTMLButtonElement | null = null
+    if (options.clearable) {
+      clearBtn = el(
+        'button',
+        {
+          class: 'input-action',
+          type: 'button',
+          'aria-label': '清空时间',
+          'data-tip': '清空',
+          hidden: !initial,
+          on: {
+            click: () => {
+              input.value = ''
+              if (clearBtn) clearBtn.hidden = true
+              onInput('')
+            },
+          },
+        },
+        iconSvg(icons.close, 14),
+      ) as HTMLButtonElement
+    }
+    input.addEventListener('input', () => {
+      if (clearBtn) clearBtn.hidden = !input.value
+      onInput(input.value)
+    })
+    return inputShell({ icon: icons.calendar, input, trailing: clearBtn })
   }
 
   /** 数字输入。 */
@@ -494,6 +613,22 @@ export class SettingsModal {
     return node
   }
 
+  /** 地域分组下拉（按 CDT 免费额度池归类展示）。 */
+  private regionPicker(initial: string, onChange: (value: string) => void): HTMLElement {
+    const node = el('select', { class: 'native-select' }) as HTMLSelectElement
+    const overseasGroup = el('optgroup', { label: '中国香港与海外（200 GB 免费池）' })
+    const domesticGroup = el('optgroup', { label: '中国内地（20 GB 免费池）' })
+    for (const option of REGION_OPTIONS) {
+      const isOverseas = option.value === 'cn-hongkong' || !option.value.startsWith('cn-')
+      const target = isOverseas ? overseasGroup : domesticGroup
+      target.append(el('option', { value: option.value, text: option.label }))
+    }
+    node.append(overseasGroup, domesticGroup)
+    node.value = initial
+    node.addEventListener('change', () => onChange(node.value))
+    return node
+  }
+
   /** 「已配置」徽章。 */
   private configuredBadge(configured: boolean): HTMLElement | null {
     return configured ? el('span', { class: 'badge badge-ok', text: '已配置' }) : null
@@ -504,7 +639,9 @@ export class SettingsModal {
     const labelNode = el('label', {})
     labelNode.append(el('span', { text: label }))
     if (badge) labelNode.append(badge)
-    return el('div', { class: 'field' }, labelNode, control)
+    const wrapper = el('div', { class: 'field' }, labelNode, control)
+    linkLabelToControl(labelNode, wrapper)
+    return wrapper
   }
 
   /** 异步按钮（测试发送 / 推送日报）。 */
@@ -596,6 +733,8 @@ export class SettingsModal {
   }
 
   private renderContent(): void {
+    this.clearLogSearchTimer?.()
+    this.clearLogSearchTimer = null
     this.paintTestButton = undefined
     switch (this.activeTab) {
       case 'accounts':
@@ -673,6 +812,7 @@ export class SettingsModal {
         on: {
           click: () => {
             this.form = blankAccountForm()
+            this.initialFormSnapshot = JSON.stringify(this.form)
             this.formOpen = true
             this.renderContent()
           },
@@ -715,6 +855,7 @@ export class SettingsModal {
             icon: icons.pencil,
             onClick: () => {
               this.form = formFromAccount(account)
+              this.initialFormSnapshot = JSON.stringify(this.form)
               this.formOpen = true
               this.renderContent()
             },
@@ -754,7 +895,7 @@ export class SettingsModal {
                 },
               }),
               el('button', {
-                class: 'button button--primary button--small',
+                class: 'button button--danger button--small',
                 type: 'button',
                 text: '确认删除',
                 on: { click: () => void this.deleteAccount(account.id) },
@@ -778,13 +919,13 @@ export class SettingsModal {
       balanceStatus.textContent = checked ? '开启' : '关闭'
     })
 
-    const scheduleStart = this.line(form.scheduleStart, (value) => {
+    const scheduleStart = this.timeLine(form.scheduleStart, (value) => {
       this.form.scheduleStart = value
-    }, { placeholder: '08:00' })
+    }, { clearable: true })
 
-    const scheduleStop = this.line(form.scheduleStop, (value) => {
+    const scheduleStop = this.timeLine(form.scheduleStop, (value) => {
       this.form.scheduleStop = value
-    }, { placeholder: '23:00' })
+    }, { clearable: true })
 
     // 进阶模式下的两个 Cron 输入框
     const scheduleTimezone = this.settings?.timezone ?? 'UTC+8'
@@ -829,7 +970,7 @@ export class SettingsModal {
           },
         ),
       ),
-      field(
+      this.labeledField(
         'AccessKey ID',
         this.line(form.accessKeyId, (value) => {
           this.form.accessKeyId = value
@@ -837,8 +978,12 @@ export class SettingsModal {
           type: 'password',
           placeholder: form.id === null ? 'LTAI5t…' : '留空保持不变',
         }),
+        this.configuredBadge(
+          form.id !== null &&
+            (this.settings?.accounts.find((a) => a.id === form.id)?.access_key_id_configured ?? true),
+        ),
       ),
-      field(
+      this.labeledField(
         'AccessKey Secret',
         this.line(form.accessKeySecret, (value) => {
           this.form.accessKeySecret = value
@@ -846,10 +991,11 @@ export class SettingsModal {
           type: 'password',
           placeholder: form.id === null ? '输入 Secret' : '留空保持不变',
         }),
+        this.configuredBadge(form.id !== null),
       ),
       field(
         '地域',
-        this.picker(form.regionId, REGION_OPTIONS, (value) => {
+        this.regionPicker(form.regionId, (value) => {
           this.form.regionId = value
         }),
       ),
@@ -1062,6 +1208,7 @@ export class SettingsModal {
       if (this.form === form) {
         this.formOpen = false
         this.form = blankAccountForm()
+        this.initialFormSnapshot = JSON.stringify(this.form)
       }
       await afterSettingsChanged()
       changed = true
@@ -1100,12 +1247,20 @@ export class SettingsModal {
 
   private renderDdns(): void {
     const config = this.settings?.ddns
+    const tokenConfigured = config?.token_configured ?? false
     replaceChildren(this.content,
       el('section', { class: 'settings-section' },
         el('div', { class: 'form-grid' },
           field('Cloudflare Zone ID', this.line(this.ddnsDraft.zoneId, value => { this.ddnsDraft.zoneId = value }, { placeholder: '域名概述中的 32 位 Zone ID' })),
           field('完整域名', this.line(this.ddnsDraft.name, value => { this.ddnsDraft.name = value }, { placeholder: 'app.example.com' })),
-          field('Cloudflare API Token', this.line(this.ddnsDraft.token, value => { this.ddnsDraft.token = value }, { type: 'password', placeholder: config?.token_configured ? '已配置，留空保持不变' : '指定 Zone 的 DNS 编辑权限' })),
+          this.labeledField(
+            'Cloudflare API Token',
+            this.line(this.ddnsDraft.token, value => { this.ddnsDraft.token = value }, {
+              type: 'password',
+              placeholder: tokenConfigured ? '已配置，留空保持不变' : '指定 Zone 的 DNS 编辑权限',
+            }),
+            this.configuredBadge(tokenConfigured),
+          ),
         ),
         el('p', { class: 'field-hint', text: '保存后，在实例编辑页开启「负载均衡」。解析每五分钟随巡检同步，失败后自动重试；DNS 缓存可能使变更延后生效。' }),
       ),
@@ -1140,7 +1295,7 @@ export class SettingsModal {
         el(
           'div',
           { class: 'form-grid settings-form' },
-          field(
+          this.labeledField(
             '站点公钥 Site Key',
             this.line(this.turnstileDraft.siteKey, (value) => {
               this.turnstileDraft.siteKey = value
@@ -1148,6 +1303,7 @@ export class SettingsModal {
               type: 'password',
               placeholder: siteKeyConfigured ? '留空保持不变' : '0x4AAAAAAAA…',
             }),
+            this.configuredBadge(siteKeyConfigured),
           ),
           this.labeledField(
             '私钥 Secret Key',
@@ -1374,9 +1530,9 @@ export class SettingsModal {
           { class: 'form-grid report-schedule' },
           field(
             `推送时间（${this.settings?.daily_report.timezone ?? this.settings?.timezone ?? 'UTC+8'}）`,
-            this.line(this.reportDraft.time, (value) => {
+            this.timeLine(this.reportDraft.time, (value) => {
               this.reportDraft.time = value
-            }, { placeholder: '09:00' }),
+            }),
           ),
           toggleRow({
             title: '启用每日日报推送',
@@ -1476,7 +1632,7 @@ export class SettingsModal {
               },
             }),
             el('button', {
-              class: 'button button--primary button--small',
+              class: 'button button--danger button--small',
               type: 'button',
               text: '确认清空',
               on: {
@@ -1554,11 +1710,36 @@ export class SettingsModal {
       )
     }
 
-    searchInput.addEventListener('input', () => {
+    let searchTimer: number | null = null
+    let composing = false
+    const clearSearchTimer = (): void => {
+      if (searchTimer !== null) {
+        window.clearTimeout(searchTimer)
+        searchTimer = null
+      }
+    }
+    this.clearLogSearchTimer = clearSearchTimer
+    const scheduleSearch = (): void => {
       keyword = searchInput.value
       confirming = false
       paintConfirm()
-      void load()
+      clearSearchTimer()
+      searchTimer = window.setTimeout(() => {
+        searchTimer = null
+        if (searchInput.isConnected) void load()
+      }, 250)
+    }
+
+    searchInput.addEventListener('compositionstart', () => {
+      composing = true
+    })
+    searchInput.addEventListener('compositionend', () => {
+      composing = false
+      scheduleSearch()
+    })
+    searchInput.addEventListener('input', () => {
+      if (composing) return
+      scheduleSearch()
     })
 
     paintFilter()

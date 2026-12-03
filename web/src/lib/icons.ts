@@ -37,6 +37,7 @@ import {
   Smartphone,
   Sun,
   Trash2,
+  User,
   X,
   Zap,
 } from 'lucide'
@@ -72,6 +73,7 @@ export const icons = {
   shield: ShieldCheck as IconNode,
   phone: Smartphone as IconNode,
   trash: Trash2 as IconNode,
+  user: User as IconNode,
   close: X as IconNode,
   sun: Sun as IconNode,
   moon: Moon as IconNode,

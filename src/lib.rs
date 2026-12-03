@@ -57,7 +57,7 @@ use worker::{
 };
 
 use crate::crypto::{
-    Crypto, MasterKey, SESSION_TTL_MS, SessionToken, TokenState, constant_time_eq, random_hex,
+    Crypto, MasterKey, SESSION_TTL_MS, SessionToken, TokenState, constant_time_str_eq, random_hex,
     session_cookie, session_token_from_cookie,
 };
 use crate::db::Db;
@@ -164,6 +164,8 @@ struct AppCtx {
     timezone: String,
     /// 高级配置（日志级别 / 锁窗口），来自 D1。
     advanced: AdvancedConfig,
+    /// 请求入口一次取回的 `settings` 键值缓存，避免同次请求内重复查表。
+    settings_map: HashMap<String, String>,
     now: i64,
 }
 
@@ -173,14 +175,14 @@ impl AppCtx {
             MasterKey::from_env(env).map_err(|err| worker::Error::RustError(err.to_string()))?;
         let db = Db::new(env);
 
-        // 读 settings 是每次请求的第一步。如果表还不存在，最可能的原因是
+        // 一次查询取回全部 settings 行。如果表还不存在，最可能的原因是
         // 忘了跑迁移；把这种情况翻译成明确的运维提示，而不是抛原始 SQL 错误。
-        let timezone = match db.get_timezone().await {
-            Ok(timezone) => timezone,
+        let settings_map = match db.get_settings_map().await {
+            Ok(map) => map,
             Err(err) => return Err(worker::Error::RustError(migration_hint(&err))),
         };
-        // 高级配置同样来自 D1；读失败时用默认值，不阻断请求
-        let advanced = db.get_advanced_config().await.unwrap_or_default();
+        let timezone = Db::timezone_from_map(&settings_map);
+        let advanced = Db::advanced_from_map(&settings_map);
 
         Ok(Self {
             env: env.clone(),
@@ -188,28 +190,26 @@ impl AppCtx {
             crypto: Crypto::new(master),
             timezone,
             advanced,
+            settings_map,
             now: now_ms(),
         })
     }
 
-    /// 读取 Turnstile 配置（来自 D1 的 `settings` 表）。
+    /// 读取 Turnstile 配置（来自入口已加载的 `settings` 缓存）。
     ///
     /// 用于公开登录页的展示；只有配置完整才渲染组件。
     /// 登录请求另由 turnstile_gate 检查，已启用但损坏的配置会拒绝登录。
-    async fn turnstile_config(&self) -> TurnstileConfig {
-        let mut config: TurnstileConfig = self
-            .db
-            .get_json_setting(setting_key::TURNSTILE)
-            .await
-            .unwrap_or_default();
+    fn turnstile_config_from_map(map: &HashMap<String, String>) -> TurnstileConfig {
+        let mut config: TurnstileConfig =
+            Db::parse_json_from_map(map, setting_key::TURNSTILE).unwrap_or_default();
         // 缺少完整配置时不向浏览器下发不可用组件。
         config.enabled = config.enabled && config.is_complete();
         config
     }
 
     /// 下发给浏览器的 site key。未启用时为空字符串，前端据此不加载脚本。
-    async fn turnstile_site_key(&self) -> String {
-        let config = self.turnstile_config().await;
+    fn turnstile_site_key(&self) -> String {
+        let config = Self::turnstile_config_from_map(&self.settings_map);
         if config.enabled {
             config.site_key.unwrap_or_default()
         } else {
@@ -222,11 +222,12 @@ impl AppCtx {
     /// 「未启用」与「已启用但私钥不可用」必须区分：前者放行，后者拒绝登录。
     /// 两者若都返回 `None`，私钥解密失败（如 `MASTER_KEY` 已轮换）时
     /// 校验会被静默跳过，人机校验失效且无任何提示。
-    async fn turnstile_gate(&self) -> TurnstileGate {
-        let config: TurnstileConfig = match self.db.get_json_setting(setting_key::TURNSTILE).await {
-            Ok(config) => config,
-            Err(_) => return TurnstileGate::Broken,
-        };
+    fn turnstile_gate(&self) -> TurnstileGate {
+        let config: TurnstileConfig =
+            match Db::parse_json_from_map(&self.settings_map, setting_key::TURNSTILE) {
+                Ok(config) => config,
+                Err(_) => return TurnstileGate::Broken,
+            };
         if !config.enabled {
             return TurnstileGate::Disabled;
         }
@@ -402,23 +403,51 @@ fn verify_credentials(app: &AppCtx, username: &str, password: &str) -> bool {
     let Some(expected_pass) = admin_password(app) else {
         return false;
     };
-    let user_ok = constant_time_eq(username.as_bytes(), expected_user.as_bytes());
-    let pass_ok = constant_time_eq(password.as_bytes(), expected_pass.as_bytes());
+    let user_ok = constant_time_str_eq(username, &expected_user);
+    let pass_ok = constant_time_str_eq(password, &expected_pass);
     // 不短路：两者都算完再合并，避免「用户名错」比「密码错」返回更快
     user_ok & pass_ok
+}
+
+/// 校验并归一化 Bark Server URL（仅允许合法的 `http` / `https` 地址）。
+fn normalize_bark_server_url(raw: &str) -> Result<String, &'static str> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Err("Bark Server URL 不能为空");
+    }
+    let parsed = url::Url::parse(trimmed).map_err(|_| "Bark Server URL 格式不合法")?;
+    if !matches!(parsed.scheme(), "https" | "http") || parsed.host_str().is_none() {
+        return Err("Bark Server URL 必须为合法的 http 或 https 地址");
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("Bark Server URL 不应包含用户名或密码");
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err("Bark Server URL 不应包含查询参数或锚点");
+    }
+    Ok(trimmed.to_string())
 }
 
 // ===========================================================================
 // 认证路由
 // ===========================================================================
 
-/// `GET /api/v1/auth/session`（公开）
+/// `GET /api/v1/auth/session[?bootstrap=1]`（公开）
 async fn handle_session(app: &AppCtx, req: &Request) -> worker::Result<Response> {
+    let params = query_map(req);
+    let want_bootstrap = query_str(&params, "bootstrap") == Some("1");
     let claims = app.session_from_request(req).await;
+    let overview = if want_bootstrap && let Some(ref c) = claims {
+        let _ = app.db.touch_session(&c.sid, now_ms()).await;
+        Some(load_overview_payload(app, false).await?)
+    } else {
+        None
+    };
     ok(&SessionResponse {
         authenticated: claims.is_some(),
-        turnstile_site_key: app.turnstile_site_key().await,
+        turnstile_site_key: app.turnstile_site_key(),
         expires_at: claims.map(|c| c.expires_at),
+        overview,
     })
 }
 
@@ -456,7 +485,7 @@ async fn handle_login(app: &AppCtx, mut req: Request) -> worker::Result<Response
     }
 
     // 1) Turnstile —— 后台没配就整体跳过（默认关闭）
-    match app.turnstile_gate().await {
+    match app.turnstile_gate() {
         TurnstileGate::Disabled => {}
         TurnstileGate::Broken => {
             log_error!("Turnstile 配置读取、完整性或解密检查失败，拒绝登录");
@@ -594,8 +623,9 @@ async fn handle_login(app: &AppCtx, mut req: Request) -> worker::Result<Response
     json_response(
         &SessionResponse {
             authenticated: true,
-            turnstile_site_key: app.turnstile_site_key().await,
+            turnstile_site_key: app.turnstile_site_key(),
             expires_at: Some(now + ttl),
+            overview: None,
         },
         200,
         Some(cookie),
@@ -677,20 +707,19 @@ async fn handle_delete_other_sessions(app: &AppCtx, current_sid: &str) -> worker
 // 概览 / 历史 / 日志
 // ===========================================================================
 
-/// `GET /api/v1/overview`
-async fn handle_overview(app: &AppCtx, req: &Request) -> worker::Result<Response> {
-    let params = query_map(req);
-    let accounts = app.db.list_accounts(false).await?;
-    let snapshots: HashMap<i64, crate::models::SnapshotRow> = app
-        .db
-        .list_snapshots()
-        .await?
+/// 组装首页概览响应数据（供 `/overview` 与首屏 `/auth/session?bootstrap=1` 复用）。
+async fn load_overview_payload(
+    app: &AppCtx,
+    refresh_transitional: bool,
+) -> worker::Result<crate::models::OverviewResponse> {
+    let (accounts, snapshot_rows) = app.db.accounts_and_snapshots(false).await?;
+    let snapshots: HashMap<i64, crate::models::SnapshotRow> = snapshot_rows
         .into_iter()
         .map(|snapshot| (snapshot.account_id, snapshot))
         .collect();
 
     // 补采独立入队，HTTP 请求只读取快照，不随账号数累积采集调用。
-    if query_str(&params, "refresh") == Some("transitional") {
+    if refresh_transitional {
         let ids: Vec<_> = accounts
             .iter()
             .filter(|account| account.is_enabled())
@@ -715,12 +744,19 @@ async fn handle_overview(app: &AppCtx, req: &Request) -> worker::Result<Response
         .map(|account| build_overview(account, snapshots.get(&account.id), &month))
         .collect::<Vec<_>>();
 
-    ok(&crate::models::OverviewResponse {
+    Ok(crate::models::OverviewResponse {
         accounts: overviews,
         timezone: app.timezone.clone(),
         total_traffic_gb: crate::models::monthly_traffic_gb(&accounts, &snapshots, &month),
         billing_month: month,
     })
+}
+
+/// `GET /api/v1/overview`
+async fn handle_overview(app: &AppCtx, req: &Request) -> worker::Result<Response> {
+    let params = query_map(req);
+    let refresh_transitional = query_str(&params, "refresh") == Some("transitional");
+    ok(&load_overview_payload(app, refresh_transitional).await?)
 }
 
 /// `GET /api/v1/history?account_id=`
@@ -763,20 +799,13 @@ async fn handle_history(app: &AppCtx, req: &Request) -> worker::Result<Response>
         }
     };
 
-    let account = app
-        .db
-        .get_account(account_id)
-        .await?
-        .ok_or_else(|| worker::Error::RustError("账号不存在".to_string()))?;
-
-    let scheduler = Scheduler::with_now(&app.env, app.now).await?;
-    let history = scheduler.traffic_history(account_id).await?;
+    let Some((account, snapshot, history)) = app.db.account_traffic_history(account_id).await?
+    else {
+        return Err(worker::Error::RustError("账号不存在".to_string()));
+    };
 
     let billing_month = crate::models::billing_month(app.now);
-    let triggered = app
-        .db
-        .get_snapshot(account_id)
-        .await?
+    let triggered = snapshot
         .map(|snapshot| snapshot.threshold_triggered(&billing_month))
         .unwrap_or(false);
 
@@ -1130,8 +1159,28 @@ async fn handle_delete_account(app: &AppCtx, account_id: i64) -> worker::Result<
 }
 
 async fn delete_account_locked(app: &AppCtx, account_id: i64) -> worker::Result<Response> {
-    if app.db.get_account(account_id).await?.is_none() {
+    let Some(account) = app.db.get_account(account_id).await? else {
         return error_response(404, "账号不存在");
+    };
+    let scheduler = Scheduler::with_now(&app.env, app.now).await?;
+    if let Err(err) = scheduler.cleanup_account_dns_before_delete(&account).await {
+        let _ = app
+            .db
+            .add_log(
+                Some(account_id),
+                "dns_failed",
+                account.instance_id_opt(),
+                &format!("删除账号「{}」时清理 DDNS 记录失败：{err}", account.name),
+                now_ms(),
+            )
+            .await;
+        return error_response_with_code(
+            502,
+            format!(
+                "无法清理该实例的 DDNS 解析记录（{err}），未删除实例；请恢复凭据与网络后重试，或先关闭负载均衡后再删除"
+            ),
+            "dns_cleanup_failed",
+        );
     }
     app.db.delete_account(account_id).await?;
     app.db
@@ -1155,17 +1204,16 @@ async fn delete_account_locked(app: &AppCtx, account_id: i64) -> worker::Result<
 /// 时区从 D1 现读，而不是用 `AppCtx` 里请求开始时的缓存：`PUT /settings/timezone`
 /// 更新后会立刻回显新值，避免界面显示「已保存但仍是旧时区」。
 async fn handle_get_settings(app: &AppCtx) -> worker::Result<Response> {
-    let telegram: TelegramConfig = app.db.get_json_setting(setting_key::TELEGRAM).await?;
-    let bark: BarkConfig = app.db.get_json_setting(setting_key::BARK).await?;
-    let report: DailyReportConfig = app.db.get_json_setting(setting_key::DAILY_REPORT).await?;
-    let timezone = app.db.get_timezone().await?;
-
-    let rows = app.db.list_accounts(false).await?;
-    let ddns = app.db.get_ddns_config().await?;
+    let (map, rows) = app.db.settings_and_accounts().await?;
+    let telegram: TelegramConfig = Db::parse_json_from_map(&map, setting_key::TELEGRAM)?;
+    let bark: BarkConfig = Db::parse_json_from_map(&map, setting_key::BARK)?;
+    let report: DailyReportConfig = Db::parse_json_from_map(&map, setting_key::DAILY_REPORT)?;
+    let timezone = Db::timezone_from_map(&map);
+    let ddns: dns::DdnsConfig = Db::parse_json_from_map(&map, setting_key::DDNS)?;
     let accounts = rows.iter().map(|account| account.to_dto()).collect();
 
-    let advanced = app.db.get_advanced_config().await.unwrap_or_default();
-    let turnstile = app.turnstile_config().await;
+    let advanced = Db::advanced_from_map(&map);
+    let turnstile = AppCtx::turnstile_config_from_map(&map);
 
     ok(&SettingsDto {
         ddns: ddns.dto(),
@@ -1300,12 +1348,12 @@ async fn handle_notify_preview(
             let Some(device_key) = device_key else {
                 return error_response(400, "请填写 Device Key 后再测试");
             };
-            let server_url = draft.server_url.trim().trim_end_matches('/');
-            if server_url.is_empty() {
-                return error_response(400, "Bark Server URL 不能为空");
-            }
+            let server_url = match normalize_bark_server_url(&draft.server_url) {
+                Ok(url) => url,
+                Err(msg) => return error_response(400, msg),
+            };
             channels.bark = Some(crate::notify::BarkChannel {
-                server_url: server_url.to_string(),
+                server_url,
                 device_key,
                 normal_level: draft.normal_level,
                 alert_level: draft.alert_level,
@@ -1425,11 +1473,10 @@ async fn handle_update_bark(app: &AppCtx, mut req: Request) -> worker::Result<Re
         );
     }
 
-    let server = payload.server_url.trim();
-    if server.is_empty() {
-        return error_response(400, "Bark Server URL 不能为空");
-    }
-    config.server_url = server.trim_end_matches('/').to_string();
+    config.server_url = match normalize_bark_server_url(&payload.server_url) {
+        Ok(url) => url,
+        Err(msg) => return error_response(400, msg),
+    };
     config.normal_level = payload.normal_level;
     config.alert_level = payload.alert_level;
     config.enabled = payload.enabled;
@@ -2045,10 +2092,37 @@ mod tests {
             authenticated: false,
             turnstile_site_key: "site-key".to_string(),
             expires_at: None,
+            overview: None,
         };
         let value = serde_json::to_value(&anonymous).expect("序列化");
         assert_eq!(value["authenticated"], false);
         assert_eq!(value["turnstile_site_key"], "site-key");
         assert!(value.get("expires_at").is_none());
+    }
+
+    #[test]
+    fn bark_server_url_validation() {
+        assert_eq!(
+            normalize_bark_server_url(" https://api.day.app/ "),
+            Ok("https://api.day.app".to_string())
+        );
+        assert_eq!(
+            normalize_bark_server_url("http://bark.internal:8080/sub/"),
+            Ok("http://bark.internal:8080/sub".to_string())
+        );
+        for invalid in [
+            "",
+            "   ",
+            "ftp://api.day.app",
+            "not-a-url",
+            "https://user:pass@api.day.app",
+            "https://api.day.app?token=1",
+            "https://api.day.app#frag",
+        ] {
+            assert!(
+                normalize_bark_server_url(invalid).is_err(),
+                "{invalid} 应被拒绝"
+            );
+        }
     }
 }

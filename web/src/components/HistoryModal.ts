@@ -20,6 +20,7 @@ import type { EChartsType, EChartsCoreOption } from 'echarts/core'
 import type { TrafficHistoryResponse, TrafficSample } from '@/api/client'
 import { el, eyebrow, iconButton, iconSvg, onEscape, replaceChildren, segmented } from '@/lib/dom'
 import { icons } from '@/lib/icons'
+import { currentTheme, THEME_EVENT } from '@/lib/theme'
 
 /**
  * echarts 按需加载。
@@ -48,15 +49,48 @@ const HOUR_MS = 60 * 60 * 1000
 
 type Range = 'hourly' | 'daily'
 
-interface DisplayPoint {
+export interface DisplayPoint {
   at: number
   traffic: number | null
+  billingMonth: string | null
 }
 
-/** 上游图表使用的固定色值，不跟随主题变量。 */
-const INK = '#111315'
-const GRID = 'rgba(173, 178, 184, .32)'
-const AXIS_TEXT = '#737780'
+interface ChartPalette {
+  ink: string
+  bar: string
+  grid: string
+  axisText: string
+  tooltipBg: string
+  tooltipBorder: string
+  symbolBorder: string
+  threshold: string
+}
+
+/** 根据当前生效主题返回图表配色。 */
+function chartPalette(): ChartPalette {
+  if (currentTheme() === 'dark') {
+    return {
+      ink: '#e6e9ed',
+      bar: '#dce4ef',
+      grid: 'rgba(164, 173, 185, .18)',
+      axisText: '#9aa1ab',
+      tooltipBg: 'rgba(32, 37, 44, .96)',
+      tooltipBorder: 'rgba(164, 173, 185, .34)',
+      symbolBorder: '#1b1f25',
+      threshold: '#f08a94',
+    }
+  }
+  return {
+    ink: '#181a1d',
+    bar: '#2c2f33',
+    grid: 'rgba(163, 169, 177, .32)',
+    axisText: '#6d727b',
+    tooltipBg: 'rgba(252, 253, 253, .97)',
+    tooltipBorder: 'rgba(118, 125, 135, .36)',
+    symbolBorder: '#fcfdfd',
+    threshold: '#bd3645',
+  }
+}
 
 /** 本地当天 00:00。 */
 function startOfLocalDay(timestamp: number): number {
@@ -70,20 +104,47 @@ function startOfLocalDay(timestamp: number): number {
  * 24 小时：25 个整点槽（含当前整点），缺失留 `null`。
  * 30 天：31 个整日槽。
  */
-function buildTimeline(data: TrafficSample[], range: Range): DisplayPoint[] {
+export function buildTimeline(
+  data: TrafficSample[],
+  range: Range,
+  nowMs = Date.now(),
+): DisplayPoint[] {
   const slotCount = range === 'hourly' ? 25 : 31
-  const step = range === 'hourly' ? HOUR_MS : 24 * HOUR_MS
-  const align = range === 'hourly' ? (t: number) => Math.floor(t / step) * step : startOfLocalDay
+  const align =
+    range === 'hourly' ? (t: number) => Math.floor(t / HOUR_MS) * HOUR_MS : startOfLocalDay
 
   const latestPoint = data.reduce((latest, point) => Math.max(latest, point.recorded_at), 0)
-  const end = Math.max(align(Date.now()), align(latestPoint))
-  const values = new Map(data.map((point) => [align(point.recorded_at), point.traffic_gb]))
+  const end = Math.max(align(nowMs), align(latestPoint))
+  const endDate = new Date(end)
+  const samples = new Map(data.map((point) => [align(point.recorded_at), point]))
 
   return Array.from({ length: slotCount }, (_, index) => {
     const offset = slotCount - 1 - index
-    const at = range === 'hourly' ? end - offset * step : startOfLocalDay(end - offset * step)
-    return { at, traffic: values.get(at) ?? null }
+    const at =
+      range === 'hourly'
+        ? end - offset * HOUR_MS
+        : new Date(endDate.getFullYear(), endDate.getMonth(), endDate.getDate() - offset).getTime()
+    const sample = samples.get(at)
+    return { at, traffic: sample?.traffic_gb ?? null, billingMonth: sample?.billing_month ?? null }
   })
+}
+
+/**
+ * 计算当前槽位相对紧邻上一槽位的新增流量。
+ *
+ * 只对比紧邻的前一个小时/前一天：若中间缺采样（`null`）或跨越账期月界，
+ * 返回 `null`，绝不把跨多天/多小时的累计差值归入单槽。
+ */
+export function computeSlotDelta(timeline: readonly DisplayPoint[], index: number): number | null {
+  const point = timeline[index]
+  const previous = index > 0 ? timeline[index - 1] : undefined
+  if (!point || point.traffic === null || !previous || previous.traffic === null) {
+    return null
+  }
+  if (point.billingMonth === null || point.billingMonth !== previous.billingMonth) {
+    return null
+  }
+  return point.traffic >= previous.traffic ? point.traffic - previous.traffic : null
 }
 
 function hourLabel(timestamp: number): string {
@@ -111,6 +172,7 @@ export class HistoryModal {
   private readonly emptyState: HTMLDivElement
   private readonly loadingState: HTMLDivElement
   private readonly rangeHost: HTMLDivElement
+  private readonly closeButton: HTMLButtonElement
 
   private chart: EChartsType | null = null
   private request: AbortController | null = null
@@ -119,6 +181,13 @@ export class HistoryModal {
   private data: TrafficHistoryResponse | null = null
   private range: Range = 'hourly'
   private removeEsc: (() => void) | null = null
+  private previousFocus: HTMLElement | null = null
+  private readonly onThemeChange = (): void => {
+    if (!this.element.hidden && this.data) this.render()
+  }
+  private readonly onResize = (): void => {
+    if (!this.element.hidden) this.chart?.resize()
+  }
 
   constructor() {
     this.title = el('h2', {})
@@ -144,6 +213,11 @@ export class HistoryModal {
     this.loadingState.hidden = true
 
     this.rangeHost = el('div', {})
+    this.closeButton = iconButton({
+      label: '关闭',
+      icon: icons.close,
+      onClick: () => this.close(),
+    })
 
     const body = el(
       'div',
@@ -169,16 +243,15 @@ export class HistoryModal {
           'header',
           {},
           el('div', {}, eyebrow('TRAFFIC HISTORY'), this.title, this.subtitle),
-          iconButton({
-            label: '关闭',
-            icon: icons.close,
-            onClick: () => this.close(),
-          }),
+          this.closeButton,
         ),
         this.rangeHost,
         body,
       ),
     )
+
+    window.addEventListener(THEME_EVENT, this.onThemeChange)
+    window.addEventListener('resize', this.onResize)
   }
 
   /**
@@ -203,9 +276,13 @@ export class HistoryModal {
     this.emptyState.hidden = true
     this.loadingState.hidden = false
 
+    if (this.element.hidden) {
+      this.previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null
+    }
     this.element.hidden = false
     document.body.style.overflow = 'hidden'
     this.removeEsc ??= onEscape(() => this.close())
+    this.closeButton.focus({ preventScroll: true })
 
     // 同时开始下载图表模块，数据到时通常已就绪
     void loadECharts()
@@ -232,6 +309,7 @@ export class HistoryModal {
 
   /** 关闭弹窗。 */
   close(): void {
+    const wasOpen = !this.element.hidden
     this.request?.abort()
     this.request = null
     this.element.hidden = true
@@ -243,6 +321,10 @@ export class HistoryModal {
     this.data = null
     this.chart?.dispose()
     this.chart = null
+    if (wasOpen && this.previousFocus?.isConnected) {
+      this.previousFocus.focus({ preventScroll: true })
+    }
+    this.previousFocus = null
   }
 
   private setRange(range: Range): void {
@@ -303,15 +385,20 @@ export class HistoryModal {
   }
 
   private buildOption(timeline: DisplayPoint[], sampled: number): EChartsCoreOption {
+    const palette = chartPalette()
     const formatLabel = this.range === 'hourly' ? hourLabel : dayLabel
     const values = timeline.map((point) => point.traffic)
     const maxValue = values.reduce<number>((max, value) => Math.max(max, value ?? 0), 0)
+    const threshold = this.data?.traffic_threshold_gb ?? 0
+    // 阈值与当前曲线在同数量级时画出虚线参考，避免当月刚起步时把纵轴撑高导致曲线贴底
+    const showThresholdLine = threshold > 0 && (maxValue <= 0 || threshold <= maxValue * 2.5)
+    const ceiling = Math.max(maxValue, showThresholdLine ? threshold : 0)
 
     const tickStep = this.range === 'hourly' ? 4 : 5
     const axis = {
       tickLine: false,
       axisLine: false,
-      tick: { fill: AXIS_TEXT, fontSize: 11 },
+      tick: { fill: palette.axisText, fontSize: 11 },
     }
 
     const common = {
@@ -319,23 +406,33 @@ export class HistoryModal {
       grid: { top: 18, right: 20, bottom: 6, left: 6, containLabel: true },
       tooltip: {
         trigger: 'axis',
-        backgroundColor: 'rgba(255, 255, 255, .96)',
-        borderColor: 'rgba(173, 178, 184, .45)',
+        backgroundColor: palette.tooltipBg,
+        borderColor: palette.tooltipBorder,
         borderWidth: 1,
-        textStyle: { color: INK, fontSize: 12 },
+        textStyle: { color: palette.ink, fontSize: 12 },
         extraCssText:
-          'border-radius:10px;box-shadow:0 16px 32px -20px rgba(15,23,42,.36)',
+          'border-radius:10px;box-shadow:0 16px 32px -20px rgba(15,23,42,.42)',
         formatter: (params: unknown) => {
           const list = Array.isArray(params) ? params : [params]
           const first = list[0] as { dataIndex?: number } | undefined
-          const point = timeline[first?.dataIndex ?? 0]
+          const index = first?.dataIndex ?? 0
+          const point = timeline[index]
           if (!point || point.traffic === null) return ''
           const when = new Date(point.at)
           const stamp =
             this.range === 'hourly'
               ? `${when.toLocaleDateString('zh-CN', { month: 'numeric', day: 'numeric' })} ${hourLabel(point.at)}`
               : when.toLocaleDateString('zh-CN')
-          return `<div style="font-weight:600;margin-bottom:2px">${stamp}</div>累计 ${point.traffic.toFixed(3)} GB`
+          const delta = computeSlotDelta(timeline, index)
+          const deltaLine =
+            delta !== null
+              ? `<div style="color:${palette.axisText};margin-top:2px">${this.range === 'hourly' ? '本小时新增' : '当日新增'} +${delta.toFixed(3)} GB</div>`
+              : ''
+          const thresholdLine =
+            threshold > 0
+              ? `<div style="color:${palette.threshold};margin-top:2px">告警阈值 ${threshold} GB</div>`
+              : ''
+          return `<div style="font-weight:600;margin-bottom:2px">${stamp}</div>累计 ${point.traffic.toFixed(3)} GB${deltaLine}${thresholdLine}`
         },
       },
       xAxis: {
@@ -349,16 +446,28 @@ export class HistoryModal {
       yAxis: {
         type: 'value' as const,
         min: 0,
-        // 只按实际数据取值域：额度可能远高于当月累计，撑开会让曲线贴底
-        max: maxValue > 0 ? maxValue * 1.15 : undefined,
+        max: ceiling > 0 ? ceiling * 1.15 : undefined,
         splitNumber: 4,
         axisLabel: {
           ...axis.tick,
           formatter: (value: number) => Number(value.toFixed(2)).toString(),
         },
-        splitLine: { lineStyle: { color: GRID } },
+        splitLine: { lineStyle: { color: palette.grid } },
       },
     }
+
+    const thresholdSeries = showThresholdLine
+      ? [
+          {
+            type: 'line',
+            name: '告警阈值',
+            data: timeline.map(() => threshold),
+            symbol: 'none',
+            silent: true,
+            lineStyle: { width: 1.4, type: 'dashed', color: palette.threshold },
+          },
+        ]
+      : []
 
     if (this.range === 'daily') {
       return {
@@ -369,8 +478,9 @@ export class HistoryModal {
             name: '累计流量',
             data: values,
             barMaxWidth: 26,
-            itemStyle: { color: INK, borderRadius: [4, 4, 0, 0] },
+            itemStyle: { color: palette.bar, borderRadius: [4, 4, 0, 0] },
           },
+          ...thresholdSeries,
         ],
       } as EChartsCoreOption
     }
@@ -387,15 +497,18 @@ export class HistoryModal {
           smooth: 0.2,
           showSymbol: sampled <= 4,
           symbolSize: 6,
-          lineStyle: { width: 2.25, color: INK },
-          itemStyle: { color: INK, borderColor: '#fff', borderWidth: 2 },
+          lineStyle: { width: 2.25, color: palette.ink },
+          itemStyle: { color: palette.ink, borderColor: palette.symbolBorder, borderWidth: 2 },
         },
+        ...thresholdSeries,
       ],
     } as EChartsCoreOption
   }
 
   /** 销毁。 */
   dispose(): void {
+    window.removeEventListener(THEME_EVENT, this.onThemeChange)
+    window.removeEventListener('resize', this.onResize)
     this.close()
     replaceChildren(this.element)
   }

@@ -9,6 +9,49 @@ pub(super) struct PendingAlert {
 }
 
 impl Scheduler {
+    /// 删除账号前必须摘除其已登记且无其它节点共用的 DDNS A 记录；失败时保留归属并阻止删号。
+    pub async fn cleanup_account_dns_before_delete(
+        &self,
+        account: &AccountRow,
+    ) -> Result<(), String> {
+        let mut config = DnsSettings::from_account(account);
+        if !config.enabled
+            || config.state.zone_id.is_empty()
+            || config.state.name.is_empty()
+            || (config.state.published_ip.is_none() && config.state.pending_ip.is_none())
+        {
+            return Ok(());
+        }
+        let before = config.state.clone();
+        let shared = self
+            .db
+            .get_ddns_config()
+            .await
+            .map_err(|e| format!("读取 DDNS 配置失败：{e}"))?;
+        let target = DdnsConfig {
+            zone_id: config.state.zone_id.clone(),
+            name: config.state.name.clone(),
+            token_enc: shared.token_enc,
+        };
+        let result = match self.dns_token(&target) {
+            Ok(token) => crate::runtime::timeout(
+                5_000,
+                self.dns_delete_ips(account.id, &target, &token, &mut config.state, None, None),
+            )
+            .await
+            .map_err(|_| "Cloudflare DNS 清理超时".to_string())
+            .and_then(|res| res),
+            Err(err) => Err(err),
+        };
+        if let Err(ref err) = result {
+            config.state.last_error = Some(err.clone());
+            if config.state != before {
+                let _ = self.db.save_dns(account.id, &config).await;
+            }
+        }
+        result
+    }
+
     /// None 只用于按实例 ID 成功查询到空列表。
     pub(super) async fn dns_reconcile(
         &self,

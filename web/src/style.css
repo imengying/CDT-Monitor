@@ -73,6 +73,8 @@
   --cyan-soft: #dceff2;
   --red: #bd3645;
   --red-soft: #fbe0e3;
+  --danger-solid: #bd3645;
+  --danger-solid-hover: #a62c3a;
   --amber: #a86608;
   --amber-soft: #f8eccb;
   /* 语义色的浅底与描边（提醒条、错误态输入框） */
@@ -153,6 +155,8 @@
   --cyan-soft: #1a3840;
   --red: #f08a94;
   --red-soft: #40242a;
+  --danger-solid: #d44252;
+  --danger-solid-hover: #e05262;
   --amber: #eec07a;
   --amber-soft: #3d301c;
   --red-soft-translucent: rgba(240, 138, 148, 0.14);
@@ -257,7 +261,7 @@ h3 {
 /* 小号大写标签：全站统一的「栏目标题前置词」 */
 .eyebrow {
   margin: 0 0 10px;
-  font-size: 10px;
+  font-size: 11px;
   font-weight: 800;
   letter-spacing: 0;
   text-transform: uppercase;
@@ -313,7 +317,7 @@ h3 {
   margin-left: 6px;
   padding: 1px 7px;
   border-radius: 99px;
-  font-size: 9px;
+  font-size: 11px;
   font-weight: 800;
   line-height: 1.5;
   letter-spacing: 0;
@@ -349,6 +353,10 @@ h3 {
   transition:
     background-color var(--duration-fast) ease,
     box-shadow var(--duration-fast) ease;
+}
+
+:root[data-theme='dark'] .native-select {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%239aa1ab' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
 }
 
 .native-select:hover {
@@ -428,7 +436,7 @@ h3 {
 .device-row > span:nth-child(2) {
   grid-column: 1;
   color: var(--muted-soft);
-  font-size: 10px;
+  font-size: 11px;
   line-height: 1.5;
   overflow-wrap: anywhere;
 }
@@ -527,6 +535,37 @@ h3 {
   gap: 26px;
 }
 
+/* 快网（<120ms）下不闪现启动转圈，慢网才平滑浮现 */
+.center-stage--loading {
+  animation: scrim-in 0.2s 0.12s ease both;
+}
+
+.boot-error-card {
+  width: min(100%, 420px);
+  padding: 20px 22px;
+  border-radius: 20px;
+  display: grid;
+  gap: 16px;
+  justify-items: center;
+  text-align: center;
+}
+
+.boot-error-card__body {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  color: var(--red-ink);
+  font-size: 13px;
+  line-height: 1.55;
+  text-align: left;
+}
+
+.boot-error-card__body svg {
+  flex: 0 0 auto;
+  margin-top: 2px;
+  color: var(--red);
+}
+
 .loading-glyph {
   width: 26px;
   height: 26px;
@@ -582,12 +621,16 @@ h3 {
 .field > label,
 .field > .field-label {
   display: block;
-  font-size: 10px;
+  font-size: 11px;
   font-weight: 800;
   letter-spacing: 0;
   color: var(--muted);
   text-transform: uppercase;
   margin: 0 0 9px 3px;
+}
+
+.field > label {
+  cursor: pointer;
 }
 
 /* 输入壳：图标 / 输入框 / 后缀共用一条内阴影轨道 */
@@ -675,6 +718,34 @@ h3 {
 .input-shell input[type='number']::-webkit-inner-spin-button {
   appearance: none;
   margin: 0;
+}
+
+.input-shell input[type='time'] {
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+}
+
+/* 输入框尾部的显隐眼睛 / 清空按钮 */
+.input-action {
+  flex: 0 0 auto;
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  border: 0;
+  border-radius: 8px;
+  display: grid;
+  place-items: center;
+  background: transparent;
+  color: var(--muted-soft);
+  cursor: pointer;
+  transition:
+    color var(--duration-fast) ease,
+    background var(--duration-fast) ease;
+}
+
+.input-action:hover {
+  color: var(--ink);
+  background: var(--surface-track);
 }
 
 .suffix {
@@ -887,6 +958,19 @@ h3 {
   transform: translateY(-1px);
 }
 
+.button--danger {
+  color: #ffffff;
+  background: var(--danger-solid);
+  box-shadow:
+    0 12px 24px -15px rgba(189, 54, 69, 0.55),
+    inset 0 1px 0 var(--highlight-strong);
+}
+
+.button--danger:hover:not(:disabled) {
+  background: var(--danger-solid-hover);
+  transform: translateY(-1px);
+}
+
 .button--small {
   min-height: 40px;
   padding: 0 14px;
@@ -936,7 +1020,7 @@ h3 {
   background: var(--surface-raised);
   transform: translateY(-1px);
   box-shadow:
-    inset 0 0 0 1px white,
+    inset 0 0 0 1px var(--highlight),
     0 0 0 1px var(--line-strong),
     0 14px 24px -18px rgba(0, 0, 0, 0.78);
 }
@@ -1009,6 +1093,15 @@ h3 {
 
 .icon-button--danger {
   color: var(--red);
+}
+
+.icon-button.is-armed {
+  color: var(--red);
+  background: var(--red-soft-translucent);
+  box-shadow:
+    inset 0 0 0 1px var(--red-line),
+    0 0 0 1px var(--red-line),
+    0 12px 22px -16px rgba(189, 54, 69, 0.45);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -1120,7 +1213,7 @@ h3 {
 
 .metric label {
   display: block;
-  font-size: 9px;
+  font-size: 11px;
   font-weight: 800;
   letter-spacing: 0;
   color: var(--muted);
@@ -1246,7 +1339,7 @@ h3 {
 
 .account-title > span {
   color: var(--muted-soft);
-  font-size: 11px;
+  font-size: 12px;
 }
 
 /* 公网 IP：紧贴地域下方，等宽字体避免数字跳动 */
@@ -1256,7 +1349,7 @@ h3 {
   align-items: center;
   gap: 4px;
   color: var(--muted);
-  font-size: 11px;
+  font-size: 12px;
   min-width: 0;
 }
 
@@ -1274,7 +1367,7 @@ h3 {
   color: inherit;
   text-align: left;
   font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
-  font-size: 11px;
+  font-size: 12px;
   letter-spacing: 0.01em;
   border-radius: 4px;
   cursor: pointer;
@@ -1285,15 +1378,23 @@ h3 {
 .account-address__toggle {
   display: grid;
   place-items: center;
-  flex: 0 0 24px;
-  width: 24px;
-  height: 24px;
+  flex: 0 0 28px;
+  width: 28px;
+  height: 28px;
   padding: 0;
   border: 0;
-  border-radius: 6px;
+  border-radius: 7px;
   background: transparent;
   color: inherit;
   cursor: pointer;
+}
+
+@media (pointer: coarse) {
+  .account-address__toggle {
+    flex-basis: 34px;
+    width: 34px;
+    height: 34px;
+  }
 }
 
 .account-address__toggle:hover {
@@ -1331,7 +1432,7 @@ h3 {
   align-items: center;
   gap: 7px;
   border-radius: 99px;
-  font-size: 10px;
+  font-size: 11px;
   font-weight: 800;
   background: var(--surface-track);
   color: var(--muted);
@@ -1375,14 +1476,66 @@ h3 {
 
 .account-billing span {
   color: var(--muted-soft);
-  font-size: 9px;
+  font-size: 11px;
   font-weight: 750;
 }
 
-.account-billing b {
+.account-billing b,
+.balance-trigger {
   color: var(--ink);
   font-size: 12px;
+  font-weight: 700;
   font-variant-numeric: tabular-nums;
+}
+
+.balance-trigger {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  text-align: right;
+  cursor: help;
+  text-decoration: underline dotted var(--line-strong);
+  text-underline-offset: 3px;
+}
+
+/* 策略与异常角标 */
+.account-tags {
+  margin-top: 12px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.strategy-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 9px;
+  border: 0;
+  border-radius: 99px;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1.5;
+  background: var(--surface-track);
+  color: var(--muted);
+}
+
+.strategy-pill--clickable {
+  cursor: pointer;
+}
+
+.strategy-pill--danger {
+  background: var(--red-soft);
+  color: var(--red);
+}
+
+.strategy-pill--warn {
+  background: var(--amber-soft);
+  color: var(--amber);
+}
+
+.strategy-pill--info {
+  background: var(--blue-soft);
+  color: var(--blue);
 }
 
 .traffic-value {
@@ -1405,12 +1558,33 @@ h3 {
 }
 
 .progress-track {
+  position: relative;
   height: 7px;
   margin-top: 13px;
   border-radius: 99px;
   background: var(--surface-track);
   box-shadow: inset 0 1px 3px var(--inset-shadow);
+}
+
+.progress-track__clip {
+  display: block;
+  width: 100%;
+  height: 100%;
+  border-radius: inherit;
   overflow: hidden;
+}
+
+.progress-threshold {
+  position: absolute;
+  top: -3px;
+  bottom: -3px;
+  width: 2px;
+  border-radius: 2px;
+  background: var(--red);
+  box-shadow: 0 0 0 1px var(--panel);
+  transform: translateX(-50%);
+  z-index: 2;
+  cursor: help;
 }
 
 .progress-track i {
@@ -1436,7 +1610,7 @@ h3 {
   justify-content: space-between;
   margin-top: 8px;
   color: var(--muted);
-  font-size: 10px;
+  font-size: 11px;
   font-weight: 700;
   font-variant-numeric: tabular-nums;
 }
@@ -1459,7 +1633,7 @@ h3 {
   align-items: center;
   gap: 7px;
   color: var(--muted-soft);
-  font-size: 10px;
+  font-size: 11px;
   font-variant-numeric: tabular-nums;
 }
 
@@ -1800,7 +1974,7 @@ h3 {
   display: block;
   margin-top: 3px;
   color: var(--muted-soft);
-  font-size: 10px;
+  font-size: 11px;
 }
 
 .account-editor__actions {
@@ -1962,13 +2136,13 @@ h3 {
 
 .log-row p {
   margin: 0 0 5px;
-  font-size: 12px;
+  font-size: 13px;
   line-height: 1.5;
 }
 
 .log-row span {
   color: var(--muted-soft);
-  font-size: 9px;
+  font-size: 11px;
   font-weight: 700;
   letter-spacing: 0;
 }
@@ -2035,6 +2209,10 @@ h3 {
 
 .toast--success svg {
   color: var(--green);
+}
+
+.toast--warn svg {
+  color: var(--amber);
 }
 
 .toast--error svg {
@@ -2283,10 +2461,10 @@ h3 {
   }
 
   .settings-tabs button {
-    min-width: 62px;
-    flex: 0 0 62px;
+    min-width: 64px;
+    flex: 0 0 64px;
     padding: 0 4px;
-    font-size: 9px;
+    font-size: 10px;
     flex-direction: column;
     gap: 4px;
   }
@@ -2323,7 +2501,6 @@ h3 {
   }
 
   .log-toolbar {
-    margin: 0 18px;
     flex-direction: column;
     align-items: stretch;
   }
@@ -2439,6 +2616,35 @@ h3 {
   flex: 0 0 auto;
 }
 
+.cron-presets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.cron-preset {
+  padding: 3px 9px;
+  border: 0;
+  border-radius: 99px;
+  background: var(--surface-track);
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 650;
+  cursor: pointer;
+  transition:
+    color var(--duration-fast) ease,
+    background var(--duration-fast) ease;
+}
+
+.cron-preset:hover {
+  color: var(--ink);
+  background: var(--surface-hover);
+}
+
+.cron-preset--clear {
+  color: var(--muted-soft);
+}
+
 .cron-field__hint {
   min-height: 18px;
 }
@@ -2475,8 +2681,6 @@ h3 {
 
 /* 日志列表在设置页里跟随内容区滚动，不再有独立的高度约束 */
 .settings-section > .log-list {
-  max-height: 460px;
-  overflow-y: auto;
+  margin-top: 12px;
   padding: 4px 0;
-  overscroll-behavior: contain;
 }

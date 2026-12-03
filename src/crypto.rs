@@ -298,6 +298,13 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
+/// 先哈希为固定 32 字节再做常量时间比较，避免因字符串长度不等提前返回而暴露凭据长度。
+pub fn constant_time_str_eq(a: &str, b: &str) -> bool {
+    let ha = blake3::hash(a.as_bytes());
+    let hb = blake3::hash(b.as_bytes());
+    constant_time_eq(ha.as_bytes(), hb.as_bytes())
+}
+
 // ===========================================================================
 // 无状态会话 Token
 // ===========================================================================
@@ -588,5 +595,13 @@ mod tests {
         assert_ne!(a, b);
         assert_eq!(a.len(), 36);
         assert_eq!(random_hex(4).expect("随机 Hex").len(), 8);
+    }
+
+    #[test]
+    fn constant_time_str_eq_handles_different_lengths() {
+        assert!(constant_time_str_eq("admin-secret", "admin-secret"));
+        assert!(!constant_time_str_eq("short", "much-longer-secret-value"));
+        assert!(!constant_time_str_eq("", "a"));
+        assert!(constant_time_str_eq("", ""));
     }
 }

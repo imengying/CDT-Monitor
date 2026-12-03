@@ -81,6 +81,7 @@ export interface SessionResponse {
   authenticated: boolean
   turnstile_site_key: string
   expires_at?: number
+  overview?: OverviewResponse
 }
 
 export interface InstanceInfo {
@@ -105,6 +106,7 @@ export interface InstanceInfo {
 }
 
 export interface AccountOverview {
+  dns: DnsConfig
   id: number
   name: string
   site_type: SiteType
@@ -164,6 +166,7 @@ export interface TrafficSample {
   recorded_at: number
   /** 当月累计流量（GB） */
   traffic_gb: number
+  billing_month: string | null
 }
 
 export interface TrafficHistoryResponse {
@@ -501,8 +504,9 @@ async function runJob(
 
 export const api = {
   // ---------------------------------------------------------------- 认证
-  session(): Promise<SessionResponse> {
-    return request<SessionResponse>('/api/v1/auth/session')
+  session(bootstrap = false): Promise<SessionResponse> {
+    const query = bootstrap ? '?bootstrap=1' : ''
+    return request<SessionResponse>(`/api/v1/auth/session${query}`)
   },
 
   async login(

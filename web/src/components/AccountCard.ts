@@ -70,6 +70,60 @@ function maskAddress(value: string): string {
   return `${value.split('.').slice(0, 2).join('.')}.*.*`
 }
 
+const STALE_SNAPSHOT_MS = 15 * 60_000
+
+export interface ThresholdPillSpec {
+  text: string
+  tone: 'danger' | 'warn'
+  tip: string
+}
+
+/**
+ * 计算熔断状态角标：只有后端确认停机且当前实例确为 `stopped` 时才展示「已熔断停机」，
+ * 避免停机待确认或实例仍在运行时误导管理员认为无需跟进。
+ */
+export function thresholdPillSpec(
+  account: Pick<
+    AccountOverview,
+    'threshold_triggered' | 'over_limit_action' | 'threshold_stop_status' | 'instances'
+  >,
+): ThresholdPillSpec | null {
+  if (!account.threshold_triggered) return null
+  if (account.over_limit_action !== 'stop_and_notify') {
+    return {
+      text: '已达告警阈值',
+      tone: 'warn',
+      tip: '当前策略为仅通知，实例保持运行',
+    }
+  }
+  const status = account.instances[0]?.status.toLowerCase() ?? ''
+  if (account.threshold_stop_status === 'confirmed' && status === 'stopped') {
+    return {
+      text: '已熔断停机',
+      tone: 'danger',
+      tip: '本月已达流量阈值且已确认实例停机，自动与手动开机均已锁定',
+    }
+  }
+  if (status === 'stopping') {
+    return {
+      text: '熔断停机中',
+      tone: 'warn',
+      tip: '已提交熔断停机指令，等待云端确认停止',
+    }
+  }
+  return {
+    text: '熔断待停机',
+    tone: 'danger',
+    tip: '本月已达流量阈值，停机尚未确认，后续巡检将继续执行停机',
+  }
+}
+
+/** 判断启用实例的快照是否已超时未更新（超过 3 个巡检周期）。 */
+function isSnapshotStale(account: AccountOverview): boolean {
+  if (!account.enabled || !account.snapshot_updated_at) return false
+  return Date.now() - account.snapshot_updated_at > STALE_SNAPSHOT_MS
+}
+
 /**
  * 计算账号数据的渲染指纹。
  *
@@ -83,9 +137,16 @@ function signatureOf(account: AccountOverview): string {
     region: account.region_name,
     threshold: account.traffic_threshold_gb,
     quota: account.quota_gb,
+    overLimitAction: account.over_limit_action,
     stopMode: account.stop_mode,
     spot: account.spot_keep_alive,
     enabled: account.enabled,
+    dns: account.dns,
+    scheduleMode: account.schedule_mode,
+    scheduleStart: account.schedule_start_time,
+    scheduleStop: account.schedule_stop_time,
+    startCron: account.schedule_start_cron,
+    stopCron: account.schedule_stop_cron,
     balance: account.balance_amount,
     currency: account.balance_currency,
     cash: account.balance_cash,
@@ -93,6 +154,8 @@ function signatureOf(account: AccountOverview): string {
     used: account.traffic_used_gb,
     percent: account.percentage,
     triggered: account.threshold_triggered,
+    thresholdStopStatus: account.threshold_stop_status,
+    syncErrors: account.sync_errors,
     trafficCurrent: account.traffic_current,
     instances: account.instances.map((instance) => ({
       id: instance.instance_id,
@@ -110,6 +173,7 @@ export class AccountCard {
   private account: AccountOverview
   private signature = ''
   private addressesVisible = false
+  private confirmStopTimer: number | null = null
 
   /** 正在执行中的操作键：`refresh` / `start` / `stop` / `keepalive`。 */
   private readonly busy = new Set<string>()
@@ -151,19 +215,29 @@ export class AccountCard {
       return
     }
     const previous = this.root
+    this.resetStopConfirm()
     this.account = account
     this.signature = next
     this.root = this.build()
     previous.replaceWith(this.root)
   }
 
+  /** 销毁定时器（卡片移除时调用）。 */
+  dispose(): void {
+    this.resetStopConfirm()
+  }
+
   /** 刷新「同步于 …」文本（不重建 DOM）。 */
   private refreshRelativeTime(account: AccountOverview): void {
     const node = this.root.querySelector<HTMLElement>('[data-role="updated-at"]')
     if (!node) return
-    node.textContent = account.snapshot_updated_at
+    const hasError = account.sync_errors.length > 0
+    const stale = hasError || isSnapshotStale(account)
+    node.parentElement?.classList.toggle('stale', stale)
+    const timeText = account.snapshot_updated_at
       ? relativeTime(account.snapshot_updated_at)
       : '等待首次同步'
+    node.textContent = hasError ? `同步告警 · ${timeText}` : timeText
   }
 
   // -------------------------------------------------------------------------
@@ -178,6 +252,7 @@ export class AccountCard {
         class: `glass-card account-card${account.threshold_triggered ? ' account-card--alert' : ''}`,
       },
       this.buildHeader(),
+      this.buildTags(),
       this.buildTrafficBlock(),
       this.buildFooter(),
     )
@@ -195,16 +270,28 @@ export class AccountCard {
 
     if (account.balance_amount !== null) {
       const breakdown = this.balanceBreakdown()
+      const amountText = humanAmount(account.balance_amount, account.balance_currency)
       billing.append(
         el(
           'div',
           {},
           el('span', { text: '账户余额' }),
-          el('b', {
-            text: humanAmount(account.balance_amount, account.balance_currency),
-            // 分项数据缺失时不挂空的悬浮提示
-            ...(breakdown ? { 'data-tip': breakdown } : {}),
-          }),
+          breakdown
+            ? el('button', {
+                class: 'balance-trigger',
+                type: 'button',
+                text: amountText,
+                'data-tip': breakdown,
+                'aria-label': `账户余额 ${amountText}（${breakdown}）`,
+                on: {
+                  click: () => {
+                    if (window.matchMedia('(hover: none)').matches) {
+                      toast(`余额明细：${breakdown}`, 'ok', 3000)
+                    }
+                  },
+                },
+              })
+            : el('b', { text: amountText }),
         ),
       )
     }
@@ -325,15 +412,95 @@ export class AccountCard {
     return parts.join(' · ')
   }
 
+  /** 策略与异常角标行（无启用项时不占位）。 */
+  private buildTags(): HTMLElement | null {
+    const account = this.account
+    const pills: HTMLElement[] = []
+
+    const addPill = (text: string, tone: 'danger' | 'warn' | 'info' | 'neutral', tip?: string, onClick?: () => void) => {
+      if (onClick) {
+        pills.push(
+          el('button', {
+            class: `strategy-pill strategy-pill--${tone} strategy-pill--clickable`,
+            type: 'button',
+            text,
+            ...(tip ? { 'data-tip': tip, 'aria-label': `${text}：${tip}` } : {}),
+            on: { click: onClick },
+          }),
+        )
+        return
+      }
+      pills.push(
+        el('span', {
+          class: `strategy-pill strategy-pill--${tone}`,
+          text,
+          ...(tip ? { 'data-tip': tip } : {}),
+        }),
+      )
+    }
+
+    const thresholdPill = thresholdPillSpec(account)
+    if (thresholdPill) {
+      addPill(thresholdPill.text, thresholdPill.tone, thresholdPill.tip)
+    }
+
+    if (account.spot_keep_alive) {
+      addPill('保活', 'info', '抢占式实例异常停机后自动拉起')
+    }
+
+    if (account.dns?.enabled) {
+      if (account.dns.last_error) {
+        const errText = account.dns.last_error
+        addPill('DDNS 异常', 'warn', errText, () => toast(`DDNS 错误：${errText}`, 'warn'))
+      } else {
+        addPill('负载均衡', 'info', '运行中自动同步至共享域名 A 记录')
+      }
+    }
+
+    if (account.schedule_mode === 'advanced') {
+      const start = account.schedule_start_cron?.trim()
+      const stop = account.schedule_stop_cron?.trim()
+      if (start && stop) {
+        addPill('Cron 启停', 'neutral', `开机 ${start} · 关机 ${stop}`)
+      } else if (start) {
+        addPill('Cron 开机', 'neutral', `开机 ${start}`)
+      } else if (stop) {
+        addPill('Cron 关机', 'neutral', `关机 ${stop}`)
+      }
+    } else {
+      const start = account.schedule_start_time?.trim()
+      const stop = account.schedule_stop_time?.trim()
+      if (start && stop) {
+        addPill(`定时 ${start}-${stop}`, 'neutral', `每日 ${start} 开机 · ${stop} 关机`)
+      } else if (start) {
+        addPill(`定时开 ${start}`, 'neutral', `每日 ${start} 定时开机`)
+      } else if (stop) {
+        addPill(`定时关 ${stop}`, 'neutral', `每日 ${stop} 定时关机`)
+      }
+    }
+
+    if (pills.length === 0) return null
+    return el('div', { class: 'account-tags' }, ...pills)
+  }
+
   /** 流量区：大号数字 + 进度条 + 百分比与阈值。 */
   private buildTrafficBlock(): HTMLElement {
     const account = this.account
     const percent = account.traffic_current ? account.percentage : 0
-    const fill = account.threshold_triggered
-      ? 'danger'
-      : percent >= 80
-        ? 'warning'
-        : ''
+    const threshold = account.traffic_threshold_gb
+    const quota = account.quota_gb
+    const effectiveRatio =
+      account.traffic_current && threshold > 0
+        ? (account.traffic_used_gb / threshold) * 100
+        : percent
+    const fill =
+      account.threshold_triggered || (threshold > 0 && account.traffic_current && account.traffic_used_gb >= threshold)
+        ? 'danger'
+        : effectiveRatio >= 80
+          ? 'warning'
+          : ''
+    const hasThresholdTick = threshold > 0 && quota > 0 && threshold < quota
+    const thresholdPercent = hasThresholdTick ? Math.min(Math.max((threshold / quota) * 100, 1), 99) : 0
 
     const historyButton = el(
       'button',
@@ -369,10 +536,21 @@ export class AccountCard {
       el(
         'div',
         { class: 'progress-track' },
-        el('i', {
-          class: fill,
-          style: { width: `${Math.min(Math.max(percent, 0), 100)}%` },
-        }),
+        el(
+          'span',
+          { class: 'progress-track__clip' },
+          el('i', {
+            class: fill,
+            style: { width: `${Math.min(Math.max(percent, 0), 100)}%` },
+          }),
+        ),
+        hasThresholdTick
+          ? el('span', {
+              class: 'progress-threshold',
+              'data-tip': `告警阈值 ${threshold} GB`,
+              style: { left: `${thresholdPercent.toFixed(2)}%` },
+            })
+          : null,
       ),
       el(
         'div',
@@ -422,13 +600,19 @@ export class AccountCard {
       )
 
       if (stopped || unknown) {
+        const lockedByThreshold =
+          account.threshold_triggered && account.over_limit_action === 'stop_and_notify'
         group.append(
           this.actionButton({
             key: 'start',
-            label: starting ? '正在启动…' : '开机',
+            label: starting
+              ? '正在启动…'
+              : lockedByThreshold
+                ? '本月流量已熔断，调高或关闭阈值后可开机'
+                : '开机',
             icon: icons.play,
             tone: 'positive',
-            disabled: starting,
+            disabled: starting || lockedByThreshold,
             onClick: () => void this.toggleInstance(primary, true),
           }),
         )
@@ -443,26 +627,46 @@ export class AccountCard {
             icon: icons.power,
             tone: 'danger',
             disabled: keepAlive || stopping,
-            onClick: () => void this.toggleInstance(primary, false),
+            onClick: () => this.handleStopClick(primary),
           }),
         )
       }
     }
 
+    const hasSyncError = account.sync_errors.length > 0
+    const stale = hasSyncError || isSnapshotStale(account)
+    const timeText = account.snapshot_updated_at
+      ? relativeTime(account.snapshot_updated_at)
+      : '等待首次同步'
+    const errorSummary = hasSyncError
+      ? account.sync_errors.join('；')
+      : stale
+        ? '距离上次成功同步已超过 15 分钟'
+        : ''
+
+    const syncNode = el(
+      'span',
+      {
+        class: stale ? 'stale' : '',
+        ...(errorSummary ? { 'data-tip': errorSummary } : {}),
+        ...(hasSyncError
+          ? {
+              style: { cursor: 'pointer' },
+              on: { click: () => toast(errorSummary, 'warn') },
+            }
+          : {}),
+      },
+      iconSvg(hasSyncError ? icons.alert : icons.calendar, 14),
+      el('span', {
+        dataset: { role: 'updated-at' },
+        text: hasSyncError ? `同步告警 · ${timeText}` : timeText,
+      }),
+    )
+
     return el(
       'footer',
       { class: 'account-card__footer' },
-      el(
-        'span',
-        {},
-        iconSvg(icons.calendar, 14),
-        el('span', {
-          dataset: { role: 'updated-at' },
-          text: account.snapshot_updated_at
-            ? relativeTime(account.snapshot_updated_at)
-            : '等待首次同步',
-        }),
-      ),
+      syncNode,
       group,
     )
   }
@@ -556,6 +760,38 @@ export class AccountCard {
     }
   }
 
+  private resetStopConfirm(): void {
+    if (this.confirmStopTimer !== null) {
+      window.clearTimeout(this.confirmStopTimer)
+      this.confirmStopTimer = null
+    }
+    const button = this.root?.querySelector<HTMLButtonElement>('[data-action="stop"]')
+    if (!button) return
+    button.classList.remove('is-armed')
+    button.dataset.tip = '关机'
+    button.setAttribute('aria-label', '关机')
+  }
+
+  /** 关机防误触二次确认。 */
+  private handleStopClick(instance: InstanceInfo): void {
+    if (this.busy.has('stop')) return
+    if (this.confirmStopTimer !== null) {
+      this.resetStopConfirm()
+      void this.toggleInstance(instance, false)
+      return
+    }
+    const button = this.root.querySelector<HTMLButtonElement>('[data-action="stop"]')
+    if (button) {
+      button.classList.add('is-armed')
+      button.dataset.tip = '再次点击确认关机'
+      button.setAttribute('aria-label', '再次点击确认关机')
+    }
+    if (window.matchMedia('(hover: none)').matches) {
+      toast('再次点击关机按钮以确认停机', 'warn', 2800)
+    }
+    this.confirmStopTimer = window.setTimeout(() => this.resetStopConfirm(), 3200)
+  }
+
   private async toggleInstance(instance: InstanceInfo, start: boolean): Promise<void> {
     if (this.busy.has(start ? 'start' : 'stop')) return
     this.markBusy(start ? 'start' : 'stop', true)
@@ -606,6 +842,7 @@ export class AccountList {
 
     for (const [id, card] of [...this.cards]) {
       if (!seen.has(id)) {
+        card.dispose()
         card.element.remove()
         this.cards.delete(id)
       }

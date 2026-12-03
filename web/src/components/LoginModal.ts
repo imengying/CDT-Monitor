@@ -29,12 +29,14 @@ import {
   field,
   iconSvg,
   inputShell,
+  passwordToggleButton,
   replaceChildren,
   textInput,
 } from '@/lib/dom'
 import { icons } from '@/lib/icons'
 import { afterLogin } from '@/lib/actions'
 import { store } from '@/lib/store'
+import { currentTheme, THEME_EVENT } from '@/lib/theme'
 
 const TURNSTILE_SCRIPT_TIMEOUT_MS = 10_000
 const TURNSTILE_SCRIPT_URL = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit'
@@ -91,6 +93,14 @@ export class LoginModal {
   private disposed = false
   private renderStarted = false
   private widgetVersion = 0
+  private readonly onThemeChange = (): void => {
+    if (this.disposed || !this.siteKey.trim() || this.widgetSection.hidden || this.widgetId === null) return
+    this.widgetVersion += 1
+    this.removeWidget()
+    this.renderStarted = false
+    this.token = ''
+    void this.renderWidget()
+  }
 
   constructor(private siteKey: string) {
     this.usernameInput = textInput({
@@ -136,8 +146,15 @@ export class LoginModal {
       el(
         'div',
         { class: 'form-stack' },
-        field('管理员用户名', inputShell({ icon: icons.cloud, input: this.usernameInput })),
-        field('管理员密码', inputShell({ icon: icons.key, input: this.passwordInput })),
+        field('管理员用户名', inputShell({ icon: icons.user, input: this.usernameInput })),
+        field(
+          '管理员密码',
+          inputShell({
+            icon: icons.key,
+            input: this.passwordInput,
+            trailing: passwordToggleButton(this.passwordInput),
+          }),
+        ),
         this.widgetSection,
       ),
       this.errorBox,
@@ -152,6 +169,7 @@ export class LoginModal {
 
     this.usernameInput.addEventListener('input', () => this.syncSubmitState())
     this.passwordInput.addEventListener('input', () => this.syncSubmitState())
+    window.addEventListener(THEME_EVENT, this.onThemeChange)
 
     if (this.siteKey.trim()) {
       void this.renderWidget()
@@ -225,7 +243,7 @@ export class LoginModal {
 
     this.widgetId = window.turnstile.render(this.widgetHost, {
       sitekey: this.siteKey,
-      theme: 'light',
+      theme: currentTheme(),
       size: 'flexible',
       language: 'zh-CN',
       // 与 NodeFlare 一致：默认显示并立即执行，通过后再收起。
@@ -369,6 +387,7 @@ export class LoginModal {
   /** 卸载时移除 widget 与定时器。 */
   dispose(): void {
     this.disposed = true
+    window.removeEventListener(THEME_EVENT, this.onThemeChange)
     this.removeWidget()
   }
 }

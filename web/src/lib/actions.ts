@@ -23,6 +23,7 @@ function handleUnauthorized(notifyUser = true): void {
   settingsRequest = null
   store.patch({
     phase: 'unauthenticated',
+    bootError: '',
     session: null,
     overview: null,
     settings: null,
@@ -65,28 +66,75 @@ export function reportError(error: unknown, fallback: string): boolean {
 // 启动与会话
 // ---------------------------------------------------------------------------
 
-/** 首次加载：探测会话，已登录则拉取数据。 */
-export async function bootstrap(): Promise<void> {
-  try {
-    const session = await api.session()
-    store.patch({ session })
-
-    if (!session.authenticated) {
-      store.patch({ phase: 'unauthenticated' })
-      return
+/** 空闲帧静默预热设置，避免与首屏概览争抢连接和 D1 调用。 */
+function scheduleSettingsPrefetch(): void {
+  const run = () => {
+    if (store.get().phase === 'ready' && !store.get().settings) {
+      void loadSettings()
     }
-    store.patch({ phase: 'ready' })
-    await Promise.all([loadOverview(), loadSettings()])
-  } catch {
-    // 会话接口本身失败（如 MASTER_KEY 未配置）也要落到登录页，避免空白屏
-    store.patch({ phase: 'unauthenticated' })
   }
+  if (typeof window.requestIdleCallback === 'function') {
+    window.requestIdleCallback(() => run(), { timeout: 1200 })
+  } else {
+    globalThis.setTimeout(run, 160)
+  }
+}
+
+let bootstrapRequest: Promise<void> | null = null
+
+/** 首次加载：单次请求探测会话并带回首屏概览；瞬时故障自动重试，不误跳登录页。 */
+export function bootstrap(): Promise<void> {
+  return bootstrapRequest ??= runBootstrap().finally(() => {
+    bootstrapRequest = null
+  })
+}
+
+async function runBootstrap(): Promise<void> {
+  store.patch({ phase: 'booting', bootError: '' })
+  let lastError: unknown = null
+
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      const session = await api.session(true)
+      if (!session.authenticated) {
+        store.patch({ session, phase: 'unauthenticated', bootError: '' })
+        return
+      }
+      store.patch({
+        session,
+        overview: session.overview ?? null,
+        overviewLoading: !session.overview,
+        overviewError: '',
+        bootError: '',
+        phase: 'ready',
+      })
+      if (!session.overview) {
+        await loadOverview()
+      }
+      scheduleSettingsPrefetch()
+      return
+    } catch (error) {
+      lastError = error
+      if (attempt === 0) {
+        await new Promise((resolve) => window.setTimeout(resolve, 350))
+      }
+    }
+  }
+
+  // 网络中断或服务端 5xx（如 MASTER_KEY 未配置）停留在启动舞台提示重试，
+  // 绝不把已有登录态的用户误导至登录表单。
+  const message =
+    lastError instanceof ApiError
+      ? lastError.message
+      : '无法连接服务，请检查网络后重试'
+  store.patch({ phase: 'booting', bootError: message })
 }
 
 /** 登录成功后的初始化。 */
 export async function afterLogin(): Promise<void> {
-  store.patch({ phase: 'ready' })
-  await Promise.all([loadOverview(), loadSettings()])
+  store.patch({ phase: 'ready', bootError: '' })
+  await loadOverview()
+  scheduleSettingsPrefetch()
 }
 
 /** 退出登录。 */

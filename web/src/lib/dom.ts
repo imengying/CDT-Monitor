@@ -212,6 +212,18 @@ export function iconButton(options: {
   return button
 }
 
+let fieldIdSeed = 0
+
+/** 为表单标签关联内部第一个可聚焦输入控件，点击标签即可聚焦。 */
+export function linkLabelToControl(labelNode: HTMLLabelElement, root: ParentNode): void {
+  const control = root.querySelector<HTMLElement>('input, select, textarea')
+  if (!control) return
+  if (!control.id) {
+    control.id = `field-control-${++fieldIdSeed}`
+  }
+  labelNode.htmlFor = control.id
+}
+
 /** 字段容器：大写标签 + 内容。 */
 export function field(label: string, ...children: Child[]): HTMLElement {
   // 标签以 `*` 结尾表示必填：渲染时把星号拆出来单独着色
@@ -224,7 +236,39 @@ export function field(label: string, ...children: Child[]): HTMLElement {
         el('i', { class: 'field-required', text: '*', title: '必填' }),
       )
     : el('label', { text: label })
-  return el('div', { class: 'field' }, labelNode, ...children)
+  const wrapper = el('div', { class: 'field' }, labelNode, ...children)
+  linkLabelToControl(labelNode, wrapper)
+  return wrapper
+}
+
+/** 为密码输入框创建显隐切换按钮。 */
+export function passwordToggleButton(input: HTMLInputElement): HTMLButtonElement {
+  let visible = false
+  const button = el('button', {
+    class: 'input-action',
+    type: 'button',
+    'aria-label': '显示内容',
+    'aria-pressed': 'false',
+    'data-tip': '显示内容',
+  }) as HTMLButtonElement
+
+  const paint = (): void => {
+    input.type = visible ? 'text' : 'password'
+    const label = visible ? '隐藏内容' : '显示内容'
+    button.setAttribute('aria-label', label)
+    button.setAttribute('data-tip', label)
+    button.setAttribute('aria-pressed', String(visible))
+    replaceChildren(button, iconSvg(visible ? icons.eyeOff : icons.eye, 15))
+  }
+
+  button.addEventListener('click', () => {
+    visible = !visible
+    paint()
+    input.focus({ preventScroll: true })
+  })
+
+  paint()
+  return button
 }
 
 /** 带图标外壳的输入框。 */
@@ -232,11 +276,13 @@ export function inputShell(options: {
   icon?: IconNode
   input: HTMLInputElement | HTMLTextAreaElement
   suffix?: string
+  trailing?: HTMLElement | null
   wide?: boolean
 }): HTMLElement {
   const children: Child[] = []
   if (options.icon) children.push(iconSvg(options.icon, 17))
   children.push(options.input)
+  if (options.trailing) children.push(options.trailing)
   if (options.suffix) children.push(el('span', { class: 'suffix', text: options.suffix }))
   return el('div', { class: 'input-shell' }, ...children)
 }

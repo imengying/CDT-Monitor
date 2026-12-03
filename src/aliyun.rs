@@ -1175,13 +1175,20 @@ pub async fn sync_account(
     client: &AliyunClient,
     region_id: &str,
     instance_filter: Option<&str>,
+    query_traffic: bool,
     query_balance: bool,
 ) -> AccountSync {
     let mut out = AccountSync::default();
 
     let instance_id = instance_filter.unwrap_or_default().trim();
     let (traffic, (balance, instance)) = crate::runtime::join2(
-        client.query_cdt_traffic(),
+        async {
+            if query_traffic {
+                Some(client.query_cdt_traffic().await)
+            } else {
+                None
+            }
+        },
         crate::runtime::join2(
             async {
                 if query_balance {
@@ -1195,7 +1202,7 @@ pub async fn sync_account(
     )
     .await;
     match traffic {
-        Ok(traffic) => {
+        Some(Ok(traffic)) => {
             if (1..MIN_PLAUSIBLE_TRAFFIC_BYTES).contains(&traffic.total_bytes()) {
                 // 有条目但总量小到不可能是真实值：多半是接口改了单位
                 // （例如从字节变成 GB），按字节解释会低估 1024³ 倍，
@@ -1207,7 +1214,8 @@ pub async fn sync_account(
             }
             out.traffic = Some(traffic);
         }
-        Err(err) => out.warnings.push(err.query_failure("流量查询")),
+        Some(Err(err)) => out.warnings.push(err.query_failure("流量查询")),
+        None => {}
     }
 
     match balance {

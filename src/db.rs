@@ -21,11 +21,29 @@ use worker::wasm_bindgen::JsValue;
 use worker::{D1Database, D1PreparedStatement, Env, Result};
 
 use crate::models::{
-    AccountRow, ActionLog, AdvancedConfig, HistoryBucket, InstanceInfo, JobRow, JobType, LogFilter,
-    SessionRow, SnapshotRow, SnapshotUpdate, TrafficSample, setting_key,
+    AccountRow, ActionLog, AdvancedConfig, InstanceInfo, JobRow, JobType, LogFilter, SessionRow,
+    SnapshotRow, SnapshotUpdate, TrafficSample, setting_key,
 };
 
 pub const ACCOUNT_BUSY: &str = "账号正在执行操作，请稍后重试";
+
+pub struct CachedCdtSample {
+    pub domestic_bytes: i64,
+    pub overseas_bytes: i64,
+    pub sampled_at: i64,
+    /// 写快照时核实缓存仍是读取到的这一份。
+    value: String,
+}
+
+// ?1 是当前实例的账号 ID，?2 是读取到的缓存原文。每条写入语句都在同一批事务中核实。
+const CDT_CACHE_IS_CURRENT: &str = "(?2 IS NULL OR EXISTS (
+    SELECT 1 FROM settings c JOIN accounts a ON a.id = ?1
+    WHERE c.key = 'cdt-cycle:' || a.cloud_account_id AND c.value = ?2
+      AND NOT EXISTS (
+          SELECT 1 FROM account_snapshots s JOIN accounts peer ON peer.id = s.account_id
+          WHERE peer.cloud_account_id = a.cloud_account_id AND s.traffic_updated_at > c.updated_at
+      )
+))";
 
 // ===========================================================================
 // 参数绑定辅助
@@ -225,6 +243,243 @@ impl Db {
     // =======================================================================
     // settings
     // =======================================================================
+
+    /// 一次读取全部业务配置键值（排除内部周期采样缓存）。
+    pub async fn get_settings_map(&self) -> Result<std::collections::HashMap<String, String>> {
+        #[derive(Deserialize)]
+        struct KvRow {
+            key: String,
+            value: String,
+        }
+        let rows: Vec<KvRow> = self
+            .query(
+                "SELECT key, value FROM settings WHERE key NOT LIKE 'cdt-cycle:%'",
+                &[],
+            )
+            .await?;
+        Ok(rows.into_iter().map(|r| (r.key, r.value)).collect())
+    }
+
+    /// 一次 `batch` 同时读取全部业务配置与账号列表（供 `GET /settings` 使用）。
+    pub async fn settings_and_accounts(
+        &self,
+    ) -> Result<(std::collections::HashMap<String, String>, Vec<AccountRow>)> {
+        #[derive(Deserialize)]
+        struct KvRow {
+            key: String,
+            value: String,
+        }
+        let db = self.conn()?;
+        let results = db
+            .batch(vec![
+                db.prepare("SELECT key, value FROM settings WHERE key NOT LIKE 'cdt-cycle:%'"),
+                db.prepare("SELECT * FROM accounts ORDER BY id ASC"),
+            ])
+            .await?;
+        for res in &results {
+            if !res.success() {
+                return Err(worker::Error::RustError(
+                    res.error()
+                        .unwrap_or_else(|| "D1 批量读取设置失败".to_string()),
+                ));
+            }
+        }
+        let kv: Vec<KvRow> = results[0].results()?;
+        let accounts: Vec<AccountRow> = results[1].results()?;
+        Ok((kv.into_iter().map(|r| (r.key, r.value)).collect(), accounts))
+    }
+
+    /// 从内存配置表解析 JSON 配置；缺失或空白时返回 `default()`。
+    pub fn parse_json_from_map<T>(
+        map: &std::collections::HashMap<String, String>,
+        key: &str,
+    ) -> Result<T>
+    where
+        T: DeserializeOwned + Default,
+    {
+        match map.get(key) {
+            Some(raw) if !raw.trim().is_empty() => serde_json::from_str(raw)
+                .map_err(|e| worker::Error::RustError(format!("配置 {key} 格式错误：{e}"))),
+            _ => Ok(T::default()),
+        }
+    }
+
+    pub fn timezone_from_map(map: &std::collections::HashMap<String, String>) -> String {
+        map.get(setting_key::TIMEZONE)
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| crate::models::DEFAULT_TIMEZONE.to_string())
+    }
+
+    pub fn advanced_from_map(map: &std::collections::HashMap<String, String>) -> AdvancedConfig {
+        Self::parse_json_from_map::<AdvancedConfig>(map, setting_key::ADVANCED)
+            .unwrap_or_default()
+            .normalized()
+    }
+
+    /// 读取同一云主账号在本轮 Cron（精确匹配 `scheduled_at` 与账期）已采回的全局流量；
+    /// 若该主账号任意实例已有更新的采样时间（如刚完成过手动刷新），拒绝返回旧缓存。
+    pub async fn get_cloud_cron_traffic(
+        &self,
+        cloud_id: &str,
+        scheduled_at: i64,
+        billing_month: &str,
+    ) -> Result<Option<CachedCdtSample>> {
+        #[derive(Deserialize)]
+        struct ValueRow {
+            value: String,
+        }
+        #[derive(Deserialize)]
+        struct MaxRow {
+            latest: Option<i64>,
+        }
+        #[derive(Deserialize)]
+        struct CachedCycle {
+            scheduled_at: i64,
+            billing_month: String,
+            domestic_bytes: i64,
+            overseas_bytes: i64,
+            sampled_at: i64,
+        }
+        let key = format!("cdt-cycle:{cloud_id}");
+        let db = self.conn()?;
+        let results = db
+            .batch(vec![
+                db.prepare("SELECT value FROM settings WHERE key = ?")
+                    .bind(&[j_text(&key)])?,
+                db.prepare(
+                    "SELECT MAX(s.traffic_updated_at) AS latest
+                     FROM account_snapshots s
+                     JOIN accounts a ON a.id = s.account_id
+                     WHERE a.cloud_account_id = ?",
+                )
+                .bind(&[j_text(cloud_id)])?,
+            ])
+            .await?;
+        for res in &results {
+            if !res.success() {
+                return Ok(None);
+            }
+        }
+        let Some(row) = results[0].results::<ValueRow>()?.into_iter().next() else {
+            return Ok(None);
+        };
+        let Ok(cached) = serde_json::from_str::<CachedCycle>(&row.value) else {
+            return Ok(None);
+        };
+        if cached.scheduled_at != scheduled_at || cached.billing_month != billing_month {
+            return Ok(None);
+        }
+        let latest = results[1]
+            .results::<MaxRow>()?
+            .into_iter()
+            .next()
+            .and_then(|r| r.latest);
+        if latest.is_some_and(|max_at| max_at > cached.sampled_at) {
+            return Ok(None);
+        }
+        Ok(Some(CachedCdtSample {
+            domestic_bytes: cached.domestic_bytes.max(0),
+            overseas_bytes: cached.overseas_bytes.max(0),
+            sampled_at: cached.sampled_at,
+            value: row.value,
+        }))
+    }
+
+    /// 缓存同一云主账号在本轮 Cron 采回的全局流量；仅在请求发起后同主账号未产生更新快照、且采样时刻不倒退时写入。
+    #[allow(clippy::too_many_arguments)]
+    pub async fn set_cloud_cron_traffic(
+        &self,
+        cloud_id: &str,
+        scheduled_at: i64,
+        billing_month: &str,
+        domestic_bytes: i64,
+        overseas_bytes: i64,
+        request_started_at: i64,
+        sampled_at: i64,
+    ) -> Result<()> {
+        let key = format!("cdt-cycle:{cloud_id}");
+        let value = serde_json::json!({
+            "scheduled_at": scheduled_at,
+            "billing_month": billing_month,
+            "domestic_bytes": domestic_bytes.max(0),
+            "overseas_bytes": overseas_bytes.max(0),
+            "sampled_at": sampled_at,
+        })
+        .to_string();
+        self.exec(
+            "INSERT INTO settings (key, value, updated_at)
+             SELECT ?1, ?2, ?3
+             WHERE NOT EXISTS (
+                 SELECT 1 FROM account_snapshots s
+                 JOIN accounts a ON a.id = s.account_id
+                 WHERE a.cloud_account_id = ?4 AND s.traffic_updated_at > ?5
+             )
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+             WHERE excluded.updated_at >= settings.updated_at",
+            &[
+                j_text(&key),
+                j_text(&value),
+                j_i64(sampled_at),
+                j_text(cloud_id),
+                j_i64(request_started_at),
+            ],
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// 手动刷新取得更新的实时流量后，淘汰所有早于该采样时刻的周期缓存。
+    pub async fn invalidate_older_cloud_cron_traffic(
+        &self,
+        cloud_id: &str,
+        sampled_at: i64,
+    ) -> Result<()> {
+        let key = format!("cdt-cycle:{cloud_id}");
+        self.exec(
+            "DELETE FROM settings WHERE key = ? AND updated_at <= ?",
+            &[j_text(&key), j_i64(sampled_at)],
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// 读取同一云主账号下其它实例在有效窗口内刚更新的账户余额。
+    pub async fn get_sibling_fresh_balance(
+        &self,
+        account_id: i64,
+        cloud_id: &str,
+        min_updated_at: i64,
+    ) -> Result<Option<(f64, Option<String>, Option<f64>, Option<f64>, i64)>> {
+        #[derive(Deserialize)]
+        struct BalanceRow {
+            balance_amount: f64,
+            balance_currency: Option<String>,
+            balance_cash: Option<f64>,
+            balance_credit: Option<f64>,
+            balance_updated_at: i64,
+        }
+        let hit: Option<BalanceRow> = self
+            .query_first(
+                "SELECT s.balance_amount, s.balance_currency, s.balance_cash, s.balance_credit, s.balance_updated_at
+                 FROM account_snapshots s
+                 JOIN accounts a ON a.id = s.account_id
+                 WHERE a.id != ? AND a.cloud_account_id = ?
+                   AND s.balance_amount IS NOT NULL AND s.balance_updated_at >= ?
+                 ORDER BY s.balance_updated_at DESC LIMIT 1",
+                &[j_i64(account_id), j_text(cloud_id), j_i64(min_updated_at)],
+            )
+            .await?;
+        Ok(hit.map(|r| {
+            (
+                r.balance_amount,
+                r.balance_currency,
+                r.balance_cash,
+                r.balance_credit,
+                r.balance_updated_at,
+            )
+        }))
+    }
 
     /// 读取一个配置项。
     pub async fn get_setting(&self, key: &str) -> Result<Option<String>> {
@@ -665,9 +920,32 @@ impl Db {
     // account_snapshots
     // =======================================================================
 
-    /// 首页读路径：一次取全部快照。
-    pub async fn list_snapshots(&self) -> Result<Vec<SnapshotRow>> {
-        self.query("SELECT * FROM account_snapshots", &[]).await
+    /// 一次 `batch` 并行读取账号列表与全部快照（减少首页、健康检查和日报的 D1 往返）。
+    pub async fn accounts_and_snapshots(
+        &self,
+        only_enabled: bool,
+    ) -> Result<(Vec<AccountRow>, Vec<SnapshotRow>)> {
+        let account_sql = if only_enabled {
+            "SELECT * FROM accounts WHERE enabled = 1 ORDER BY id ASC"
+        } else {
+            "SELECT * FROM accounts ORDER BY id ASC"
+        };
+        let db = self.conn()?;
+        let results = db
+            .batch(vec![
+                db.prepare(account_sql),
+                db.prepare("SELECT * FROM account_snapshots"),
+            ])
+            .await?;
+        for res in &results {
+            if !res.success() {
+                return Err(worker::Error::RustError(
+                    res.error()
+                        .unwrap_or_else(|| "D1 批量读取概览失败".to_string()),
+                ));
+            }
+        }
+        Ok((results[0].results()?, results[1].results()?))
     }
 
     /// 取单个账号快照。
@@ -693,7 +971,7 @@ impl Db {
         Ok(())
     }
 
-    /// 覆盖写入快照。
+    /// 覆盖写入快照及对应历史。共享缓存过期时整批跳过，返回 `false` 让巡检重试。
     ///
     /// `threshold_triggered_month` 不参与普通写入：
     /// * 账期内保留原值（已触发则继续禁止开机）；
@@ -702,17 +980,20 @@ impl Db {
         &self,
         update: &SnapshotUpdate,
         sample: Option<(f64, i64, i64)>,
-    ) -> Result<()> {
+        cached_cdt: Option<&CachedCdtSample>,
+    ) -> Result<bool> {
         let instances_json = serde_json::to_string(&update.instances)
             .map_err(|e| worker::Error::RustError(format!("实例列表序列化失败：{e}")))?;
+        let cache_value = cached_cdt.map(|sample| sample.value.as_str());
         let snapshot = self
-            .stmt(
+            .stmt(&format!(
                 "INSERT INTO account_snapshots (
                 account_id, balance_amount, balance_currency, balance_cash, balance_credit,
                 cdt_domestic_bytes, cdt_overseas_bytes, billing_month,
                 instances_json, threshold_triggered_month, updated_at,
                 traffic_updated_at, balance_updated_at, instances_updated_at, sync_errors_json
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?)
+             ) SELECT ?1, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL, ?11, ?12, ?13, ?14, ?15
+               WHERE {CDT_CACHE_IS_CURRENT}
              ON CONFLICT(account_id) DO UPDATE SET
                 balance_amount = excluded.balance_amount,
                 balance_currency = excluded.balance_currency,
@@ -731,10 +1012,11 @@ impl Db {
                     WHEN account_snapshots.threshold_triggered_month = excluded.billing_month
                         THEN account_snapshots.threshold_triggered_month
                     ELSE NULL
-                END",
-            )?
+                END"
+            ))?
             .bind(&[
                 j_i64(update.account_id),
+                j_opt_text(cache_value),
                 j_opt_f64(update.balance_amount),
                 j_opt_text(update.balance_currency.as_deref()),
                 j_opt_f64(update.balance_cash),
@@ -751,10 +1033,11 @@ impl Db {
             ])?;
         let mut statements = vec![snapshot];
         if let Some((traffic, at, day)) = sample {
-            statements.extend(self.traffic_statements(update.account_id, traffic, at, day)?);
+            statements.extend(self.traffic_statements(update, traffic, at, day, cache_value)?);
         }
-        self.conn()?.batch(statements).await?;
-        Ok(())
+        let results = self.conn()?.batch(statements).await?;
+        let changes = results[0].meta()?.and_then(|meta| meta.changes);
+        Ok(changes.is_some_and(|count| count > 0))
     }
 
     /// 标记本月已触发流量熔断。
@@ -853,52 +1136,104 @@ impl Db {
     /// 日表 31 条，混在一张表里反而要靠时间窗过滤。
     fn traffic_statements(
         &self,
-        account_id: i64,
+        update: &SnapshotUpdate,
         traffic_gb: f64,
-        now_ms: i64,
+        sampled_at: i64,
         day_start_ms: i64,
+        cache_value: Option<&str>,
     ) -> Result<Vec<D1PreparedStatement>> {
-        let hour = now_ms / 3_600_000 * 3_600_000;
-        let value = traffic_gb.max(0.0);
-        Ok(vec![
-            self.stmt("INSERT INTO traffic_hourly (account_id, recorded_at, traffic) VALUES (?, ?, ?) ON CONFLICT(account_id, recorded_at) DO UPDATE SET traffic = excluded.traffic WHERE traffic_hourly.traffic != excluded.traffic")?
-                .bind(&[j_i64(account_id), j_i64(hour), j_f64(value)])?,
-            self.stmt("INSERT INTO traffic_daily (account_id, recorded_at, traffic) VALUES (?, ?, ?) ON CONFLICT(account_id, recorded_at) DO UPDATE SET traffic = excluded.traffic WHERE traffic_daily.traffic != excluded.traffic")?
-                .bind(&[j_i64(account_id), j_i64(day_start_ms), j_f64(value)])?,
-        ])
+        let hour_start_ms = sampled_at / 3_600_000 * 3_600_000;
+        let buckets = [
+            ("traffic_hourly", hour_start_ms),
+            ("traffic_daily", day_start_ms),
+        ];
+        buckets
+            .into_iter()
+            .map(|(table, start)| {
+                self.stmt(&format!(
+                    "INSERT INTO {table} (account_id, recorded_at, traffic, billing_month)
+                     SELECT ?1, ?3, ?4, ?5 WHERE {CDT_CACHE_IS_CURRENT}
+                     ON CONFLICT(account_id, recorded_at) DO UPDATE SET
+                        traffic = excluded.traffic, billing_month = excluded.billing_month
+                     WHERE {table}.traffic != excluded.traffic
+                        OR {table}.billing_month IS NOT excluded.billing_month"
+                ))?
+                .bind(&[
+                    j_i64(update.account_id),
+                    j_opt_text(cache_value),
+                    j_i64(start),
+                    j_f64(traffic_gb.max(0.0)),
+                    j_text(&update.billing_month),
+                ])
+            })
+            .collect()
     }
 
-    /// 取最近 N 个小时点 / 天点，按时间升序返回。
-    pub async fn traffic_history(
+    /// 一次 `batch` 读取指定账号、快照及小时/日流量历史（将 `/history` 的 5 次查询降为 1 次）。
+    pub async fn account_traffic_history(
         &self,
         account_id: i64,
-        bucket: HistoryBucket,
-    ) -> Result<Vec<TrafficSample>> {
-        let (table, limit) = match bucket {
-            HistoryBucket::Hour => ("traffic_hourly", 25i64),
-            HistoryBucket::Day => ("traffic_daily", 31i64),
-        };
+    ) -> Result<
+        Option<(
+            AccountRow,
+            Option<SnapshotRow>,
+            crate::models::TrafficHistory,
+        )>,
+    > {
         #[derive(Deserialize)]
-        struct Row {
+        struct SampleRow {
             traffic: f64,
             recorded_at: i64,
+            billing_month: Option<String>,
         }
-        let sql = format!(
-            "SELECT traffic, recorded_at FROM {table}
-             WHERE account_id = ?
-             ORDER BY recorded_at DESC
-             LIMIT {limit}"
-        );
-        let rows: Vec<Row> = self.query(&sql, &[j_i64(account_id)]).await?;
-        let mut out: Vec<TrafficSample> = rows
-            .into_iter()
-            .map(|r| TrafficSample {
-                recorded_at: r.recorded_at,
-                traffic_gb: r.traffic.max(0.0),
-            })
-            .collect();
-        out.sort_by_key(|p| p.recorded_at);
-        Ok(out)
+        let db = self.conn()?;
+        let results = db
+            .batch(vec![
+                db.prepare("SELECT * FROM accounts WHERE id = ?")
+                    .bind(&[j_i64(account_id)])?,
+                db.prepare("SELECT * FROM account_snapshots WHERE account_id = ?")
+                    .bind(&[j_i64(account_id)])?,
+                db.prepare(
+                    "SELECT traffic, recorded_at, billing_month FROM traffic_hourly
+                     WHERE account_id = ? ORDER BY recorded_at DESC LIMIT 25",
+                )
+                .bind(&[j_i64(account_id)])?,
+                db.prepare(
+                    "SELECT traffic, recorded_at, billing_month FROM traffic_daily
+                     WHERE account_id = ? ORDER BY recorded_at DESC LIMIT 31",
+                )
+                .bind(&[j_i64(account_id)])?,
+            ])
+            .await?;
+        for res in &results {
+            if !res.success() {
+                return Err(worker::Error::RustError(
+                    res.error()
+                        .unwrap_or_else(|| "D1 批量读取流量历史失败".to_string()),
+                ));
+            }
+        }
+        let Some(account) = results[0].results::<AccountRow>()?.into_iter().next() else {
+            return Ok(None);
+        };
+        let snapshot = results[1].results::<SnapshotRow>()?.into_iter().next();
+        let to_samples = |rows: Vec<SampleRow>| -> Vec<TrafficSample> {
+            let mut out: Vec<TrafficSample> = rows
+                .into_iter()
+                .map(|r| TrafficSample {
+                    recorded_at: r.recorded_at,
+                    traffic_gb: r.traffic.max(0.0),
+                    billing_month: r.billing_month,
+                })
+                .collect();
+            out.sort_by_key(|p| p.recorded_at);
+            out
+        };
+        let history = crate::models::TrafficHistory {
+            hourly: to_samples(results[2].results()?),
+            daily: to_samples(results[3].results()?),
+        };
+        Ok(Some((account, snapshot, history)))
     }
 
     // =======================================================================
@@ -944,9 +1279,11 @@ impl Db {
     }
 
     pub async fn recover_jobs(&self, now: i64) -> Result<()> {
-        self.exec("UPDATE jobs SET status = 'failed', error_msg = '执行中断或超时，请刷新实例状态后重新提交', finished_at = ? WHERE (status = 'running' AND COALESCE(started_at, created_at) <= ?) OR (status = 'pending' AND created_at <= ?)",
+        let changed = self.exec("UPDATE jobs SET status = 'failed', error_msg = '执行中断或超时，请刷新实例状态后重新提交', finished_at = ? WHERE (status = 'running' AND COALESCE(started_at, created_at) <= ?) OR (status = 'pending' AND created_at <= ?)",
             &[j_i64(now), j_i64(now - 60_000), j_i64(now - 24 * 60 * 60 * 1000)]).await?;
-        self.exec("DELETE FROM locks WHERE owner IN (SELECT id FROM jobs WHERE status IN ('failed', 'success'))", &[]).await?;
+        if changed > 0 {
+            self.exec("DELETE FROM locks WHERE owner IN (SELECT id FROM jobs WHERE status IN ('failed', 'success'))", &[]).await?;
+        }
         Ok(())
     }
 
@@ -1016,12 +1353,6 @@ impl Db {
         }
     }
 
-    /// 清理过期任务记录。
-    pub async fn purge_jobs(&self, before_ms: i64) -> Result<usize> {
-        self.exec("DELETE FROM jobs WHERE created_at < ?", &[j_i64(before_ms)])
-            .await
-    }
-
     // =======================================================================
     // action_logs
     // =======================================================================
@@ -1068,15 +1399,6 @@ impl Db {
              ORDER BY l.created_at DESC LIMIT ?"
         );
         self.query(&sql, &params).await
-    }
-
-    /// 清理过期日志。
-    pub async fn purge_logs(&self, before_ms: i64) -> Result<usize> {
-        self.exec(
-            "DELETE FROM action_logs WHERE created_at < ?",
-            &[j_i64(before_ms)],
-        )
-        .await
     }
 
     /// 清空日志，可按同一套过滤条件收窄（不传则全清）。
@@ -1174,16 +1496,6 @@ impl Db {
         Ok(changed > 0)
     }
 
-    /// 清理已过期的锁。
-    pub async fn purge_locks(&self, now_ms: i64) -> Result<usize> {
-        self.exec(
-            "DELETE FROM locks WHERE expires_at <= ? AND NOT EXISTS (
-                SELECT 1 FROM jobs WHERE jobs.id = locks.owner AND jobs.status IN ('pending', 'running')
-             )",
-            &[j_i64(now_ms)],
-        ).await
-    }
-
     /// 固定窗口原子计数：并发请求不能绕过额度，超额请求不继续写库。
     pub async fn allow_login(
         &self,
@@ -1194,15 +1506,6 @@ impl Db {
     ) -> Result<bool> {
         Ok(self.exec("INSERT INTO login_attempts (bucket, attempts, expires_at) VALUES (?, 1, ?) ON CONFLICT(bucket) DO UPDATE SET attempts = CASE WHEN login_attempts.expires_at <= ? THEN 1 ELSE login_attempts.attempts + 1 END, expires_at = CASE WHEN login_attempts.expires_at <= ? THEN excluded.expires_at ELSE login_attempts.expires_at END WHERE login_attempts.expires_at <= ? OR login_attempts.attempts < ?",
             &[j_text(bucket), j_i64(now + window_ms), j_i64(now), j_i64(now), j_i64(now), j_i64(limit)]).await? > 0)
-    }
-
-    pub async fn purge_login_attempts(&self, now: i64) -> Result<()> {
-        self.exec(
-            "DELETE FROM login_attempts WHERE expires_at <= ?",
-            &[j_i64(now)],
-        )
-        .await?;
-        Ok(())
     }
 
     // =======================================================================
@@ -1238,9 +1541,14 @@ impl Db {
 
     /// 会话是否仍然有效（存在、未过期）。
     pub async fn session_is_active(&self, sid: &str, now_ms: i64) -> Result<bool> {
-        let hit: Option<SessionRow> = self
+        #[derive(Deserialize)]
+        struct ActiveHit {
+            #[allow(dead_code)]
+            ok: i64,
+        }
+        let hit: Option<ActiveHit> = self
             .query_first(
-                "SELECT * FROM sessions WHERE sid = ? AND expires_at > ?",
+                "SELECT 1 AS ok FROM sessions WHERE sid = ? AND expires_at > ?",
                 &[j_text(sid), j_i64(now_ms)],
             )
             .await?;
@@ -1283,34 +1591,50 @@ impl Db {
         .await
     }
 
-    /// 清理过期会话。
-    pub async fn purge_sessions(&self, now_ms: i64) -> Result<usize> {
-        self.exec(
-            "DELETE FROM sessions WHERE expires_at <= ?",
-            &[j_i64(now_ms)],
-        )
-        .await
-    }
-
     // =======================================================================
     // 维护
     // =======================================================================
 
-    /// 清理过期流量采样。
-    pub async fn purge_history(&self, before_ms: i64) -> Result<usize> {
-        let hourly = self
-            .exec(
-                "DELETE FROM traffic_hourly WHERE recorded_at < ?",
-                &[j_i64(before_ms)],
+    /// 一次原子 `batch` 执行全部周期性清理任务，减少维护消息的 D1 往返。
+    pub async fn run_housekeeping_deletes(
+        &self,
+        now_ms: i64,
+        history_before_ms: i64,
+        logs_before_ms: i64,
+        jobs_before_ms: i64,
+    ) -> Result<()> {
+        let db = self.conn()?;
+        let statements = vec![
+            db.prepare("DELETE FROM login_attempts WHERE expires_at <= ?")
+                .bind(&[j_i64(now_ms)])?,
+            db.prepare(
+                "DELETE FROM locks WHERE expires_at <= ? AND NOT EXISTS (
+                    SELECT 1 FROM jobs WHERE jobs.id = locks.owner AND jobs.status IN ('pending', 'running')
+                 )",
             )
-            .await?;
-        let daily = self
-            .exec(
-                "DELETE FROM traffic_daily WHERE recorded_at < ?",
-                &[j_i64(before_ms)],
-            )
-            .await?;
-        Ok(hourly + daily)
+            .bind(&[j_i64(now_ms)])?,
+            db.prepare("DELETE FROM sessions WHERE expires_at <= ?")
+                .bind(&[j_i64(now_ms)])?,
+            db.prepare("DELETE FROM settings WHERE key LIKE 'cdt-cycle:%' AND updated_at <= ?")
+                .bind(&[j_i64(now_ms - 60 * 60_000)])?,
+            db.prepare("DELETE FROM traffic_hourly WHERE recorded_at < ?")
+                .bind(&[j_i64(history_before_ms)])?,
+            db.prepare("DELETE FROM traffic_daily WHERE recorded_at < ?")
+                .bind(&[j_i64(history_before_ms)])?,
+            db.prepare("DELETE FROM action_logs WHERE created_at < ?")
+                .bind(&[j_i64(logs_before_ms)])?,
+            db.prepare("DELETE FROM jobs WHERE created_at < ?")
+                .bind(&[j_i64(jobs_before_ms)])?,
+        ];
+        let results = db.batch(statements).await?;
+        for res in &results {
+            if !res.success() {
+                return Err(worker::Error::RustError(
+                    res.error().unwrap_or_else(|| "D1 维护清理失败".to_string()),
+                ));
+            }
+        }
+        Ok(())
     }
 }
 

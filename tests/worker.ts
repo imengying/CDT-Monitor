@@ -7,7 +7,7 @@ import { Miniflare, type WorkerOptions, type Request as MiniflareRequest } from 
 import type { D1Database } from '@cloudflare/workers-types'
 import type {
   AcceptedJob, AccountDto, ActionLog, InstanceInfo, JobDto, OverviewResponse, SessionsResponse,
-  SessionResponse, SettingsResponse,
+  SessionResponse, SettingsResponse, TrafficHistoryResponse,
 } from '../web/src/api/client.ts'
 import type { FixtureState, SnapshotRow, AccountRow, DnsSettings, DdnsConfig, StoredReport } from './types.ts'
 
@@ -34,7 +34,7 @@ const state: FixtureState = {
   barkFailed: false, lastBark: null, lastTelegram: null,
 }
 let trafficGate: Promise<void> | null = null
-let instanceGate: Promise<void> | null = null
+let instanceGate: ((url: URL) => Promise<void>) | null = null
 let notificationGate: Promise<void> | null = null
 const testDirectory = await mkdtemp(resolve(tmpdir(), 'cdt-worker-test-'))
 const monitor = { name: 'monitor',
@@ -147,7 +147,7 @@ const monitor = { name: 'monitor',
           await new Promise(resolve => setTimeout(resolve, 3800))
           if (state.slowDescribeAttempts > 0) return Response.json({ Code: 'ServiceUnavailable' }, { status: 503 })
         }
-        if (instanceGate) await instanceGate
+        if (instanceGate) await instanceGate(url)
         if (state.instancesFailed) return fail()
         if (state.instanceReleased) return Response.json({ Instances: { Instance: [] } })
         // 官方接口仅在请求扩展属性时返回主网卡 IPv6，避免只测解析器而漏测请求。
@@ -250,6 +250,14 @@ try {
         ])
       }
     }
+    if (filename === 'init_007_traffic_history_month.sql') {
+      const regular = Date.parse('2026-12-30T00:00:00+09:00')
+      const crossing = Date.parse('2027-01-01T00:00:00+09:00')
+      await db.batch([
+        db.prepare('INSERT INTO traffic_hourly (account_id, recorded_at, traffic) VALUES (996, ?, 5)').bind(crossing),
+        db.prepare('INSERT INTO traffic_daily (account_id, recorded_at, traffic) VALUES (996, ?, 4), (996, ?, 8)').bind(regular, crossing),
+      ])
+    }
     if (filename === 'init_003_reliability.sql') {
       await db.batch([
         db.prepare("INSERT INTO accounts (id, name, access_key_id, encrypted_access_key_secret, instance_id, traffic_threshold_gb, enabled, created_at, updated_at) VALUES (999, 'Legacy', 'legacy-key', 'preserved-ciphertext', 'i-legacy', 180, 0, 1, 1)"),
@@ -269,6 +277,8 @@ try {
     ['2027-01', null, null, null],
     ['2027-01', '2027-01', '2027-01', 'confirmed'],
   ])
+  assert.deepEqual((await db.prepare('SELECT traffic, billing_month FROM traffic_hourly WHERE account_id = 996').raw()), [[5, '2026-12']])
+  assert.deepEqual((await db.prepare('SELECT traffic, billing_month FROM traffic_daily WHERE account_id = 996 ORDER BY recorded_at').raw()), [[4, '2026-12'], [8, null]])
   await db.prepare('DELETE FROM accounts WHERE id IN (996, 997, 998)').run()
   assert.equal(legacy.cdt_overseas_bytes, 123456)
   assert.equal(legacy.threshold_limit_gb, 180)
@@ -368,6 +378,13 @@ try {
   const config = { name: 'Fixture', site_type: 'intl', access_key_id: 'fixture-access-key', access_key_secret: 'fixture-secret', region_id: 'cn-hongkong', instance_id: 'i-review', traffic_threshold_gb: 180, over_limit_action: 'stop_and_notify', stop_mode: 'StopCharging', enabled: true, spot_keep_alive: false }
   const account = await api<AccountDto>('accounts', 'POST', config)
   const id = account.id
+  const anonBootstrap = await (await request('auth/session?bootstrap=1', 'GET', undefined, undefined, '')).json() as SessionResponse
+  assert.equal(anonBootstrap.authenticated, false)
+  assert.equal(anonBootstrap.overview, undefined, 'unauthenticated bootstrap must not expose overview')
+  const authBootstrap = await api<SessionResponse>('auth/session?bootstrap=1')
+  assert.equal(authBootstrap.authenticated, true)
+  assert.equal(required(authBootstrap.overview).accounts.length, 1, 'authenticated bootstrap returns overview in a single round-trip')
+  assert.equal((await api<SessionResponse>('auth/session')).overview, undefined)
   const snapshot = async () => required(await db.prepare('SELECT * FROM account_snapshots WHERE account_id = ?').bind(id).first<SnapshotRow>())
   const refresh = (expected?: 'success' | 'failed') => runJob(`accounts/${id}/refresh`, expected)
   await api('settings/telegram', 'PUT', { enabled: true, token: '123456:fixture-token-for-tests', chat_id: 'fixture-chat' })
@@ -503,6 +520,8 @@ try {
   assert.equal(state.stops, stops)
   const overview = await api<OverviewResponse>('overview')
   assert.equal(overview.accounts[0].traffic_current, false)
+  assert.equal(overview.accounts[0].schedule_mode, 'simple')
+  assert.deepEqual(overview.accounts[0].dns, { enabled: false, last_error: null })
   assert.ok(overview.accounts[0].sync_errors.length)
   const unsentReport = await runJob('reports/daily', 'failed')
   assert.match(required(unsentReport.error_msg), /未配置任何通知渠道，日报未发送/)
@@ -570,6 +589,47 @@ try {
   const partiallySent = await runJob('reports/daily')
   assert.match(required(partiallySent.result_msg), /telegram ✅.*bark ❌/)
   state.barkFailed = false
+  assert.equal((await request('settings/bark', 'PUT', { ...barkDraft, server_url: 'ftp://invalid.test' })).status, 400)
+  assert.equal((await request('settings/bark', 'PUT', { ...barkDraft, server_url: 'https://' + 'a'.repeat(70_000) + '.test' })).status, 400)
+  {
+    // 无 Content-Length 的流式大包必须在累计超 64 KiB 时立即中止读取并返回 400，无需等待完整请求体结束。
+    let releaseTail!: () => void
+    const tailGate = new Promise<void>(resolve => { releaseTail = resolve })
+    let sentChunks = 0
+    const chunk = new Uint8Array(20 * 1024).fill(0x61)
+    const body = new ReadableStream<Uint8Array>({
+      async pull(controller) {
+        sentChunks++
+        if (sentChunks <= 4) {
+          // 4 × 20 KiB = 80 KiB > 64 KiB
+          controller.enqueue(chunk)
+          return
+        }
+        // 若服务端仍在等待完整读入请求体（req.bytes()），此处将永久挂起超时。
+        await tailGate
+        controller.close()
+      },
+      cancel() {
+        releaseTail()
+      },
+    })
+    try {
+      const streamRes = await Promise.race([
+        mf.dispatchFetch('https://monitor.test/api/v1/settings/bark', {
+          method: 'PUT',
+          headers: { 'content-type': 'application/json', cookie, 'cf-connecting-ip': '192.0.2.1' },
+          body,
+          duplex: 'half',
+        } as Parameters<typeof mf.dispatchFetch>[1]),
+        new Promise<never>((_, reject) => setTimeout(() => reject(new Error('stream limit waited for full body EOF')), 5_000)),
+      ])
+      assert.equal(streamRes.status, 400)
+      assert.match((await streamRes.json() as { error: string }).error, /请求体过大/)
+    } finally {
+      releaseTail()
+    }
+  }
+  console.log('✓ 无 Content-Length 流式大请求体超 64 KiB 即刻中止读取')
   await api('settings/bark', 'PUT', { ...barkDraft, enabled: false, device_key: '' })
   await api('settings/telegram', 'PUT', { enabled: false })
   console.log('✓ 通知测试使用未保存表单、空密钥复用已存配置，草稿不落库，日报部分送达保留失败详情')
@@ -692,7 +752,7 @@ try {
   assert.deepEqual((JSON.parse((await snapshot()).sync_errors_json) as string[]), [])
   console.log('✓ 实例未返回 IPv6 时按官方 ENI 结构补查，覆盖主副网卡、分页、移除和权限/超时告警，不影响实例状态')
 
-  await api('accounts', 'POST', { ...config, name: 'Second', traffic_threshold_gb: 0 })
+  const secondShared = await api<AccountDto>('accounts', 'POST', { ...config, name: 'Second', traffic_threshold_gb: 0 })
   await db.prepare("INSERT INTO jobs (id, job_type, status, created_at, payload_json) VALUES ('queued-batch', 'refresh_all', 'pending', ?, '{}')").bind(Date.now()).run()
   await db.prepare("INSERT INTO locks (name, owner, expires_at) VALUES ('job:refresh_all', 'queued-batch', 1)").run()
   response = await request('refresh', 'POST')
@@ -715,6 +775,153 @@ try {
   assert.equal(await db.prepare("SELECT * FROM locks WHERE owner = 'interrupted'").first(), null)
   assert.equal(state.stops, stops, 'ambiguous stop must not be replayed')
   console.log('✓ 中断任务收敛为失败并释放锁，不重放启停指令')
+
+  {
+    // 复现与回归：同主账号旧 Cron 流量缓存绝不能覆盖手动刷新的新快照或解除熔断重新开机。
+    await api(`accounts/${secondShared.id}`, 'PUT', {
+      ...config,
+      name: 'Second',
+      traffic_threshold_gb: 180,
+      over_limit_action: 'stop_and_notify',
+      spot_keep_alive: true,
+      enabled: true,
+    })
+    state.stopFailed = false
+    state.startFailed = false
+    state.status = 'Running'
+    state.traffic = 100
+    const sharedCycle = ++cronSequence
+    const firstCronRes = await worker.queue('cdt-monitor-tasks', [{
+      id: crypto.randomUUID(),
+      timestamp: new Date(),
+      attempts: 1,
+      body: { Cron: { account_id: id, scheduled_at: sharedCycle } },
+    }])
+    assert.equal(firstCronRes.outcome, 'ok')
+
+    // 手动刷新确认用量为 190 GB 并触发熔断停机，随后把阈值从 180 调到 185 GB。
+    state.traffic = 190
+    await runJob(`accounts/${secondShared.id}/refresh`)
+    assert.equal(state.status, 'Stopped')
+    const manualSnap = required(await db.prepare('SELECT cdt_overseas_bytes, traffic_updated_at, threshold_triggered_month FROM account_snapshots WHERE account_id = ?')
+      .bind(secondShared.id).first<Pick<SnapshotRow, 'cdt_overseas_bytes' | 'traffic_updated_at' | 'threshold_triggered_month'>>())
+    assert.equal(manualSnap.cdt_overseas_bytes, 190 * 1024 ** 3)
+    assert.ok(manualSnap.threshold_triggered_month)
+
+    await api(`accounts/${secondShared.id}`, 'PUT', {
+      ...config,
+      name: 'Second',
+      traffic_threshold_gb: 185,
+      over_limit_action: 'stop_and_notify',
+      spot_keep_alive: true,
+      enabled: true,
+    })
+
+    // 延迟到达的同轮 Cron 处理兄弟实例时，不能把旧缓存的 100 GB 写回快照或触发保活开机。
+    const startsBeforeDelayedCron = state.starts
+    const delayedCronRes = await worker.queue('cdt-monitor-tasks', [{
+      id: crypto.randomUUID(),
+      timestamp: new Date(),
+      attempts: 1,
+      body: { Cron: { account_id: secondShared.id, scheduled_at: sharedCycle } },
+    }])
+    assert.equal(delayedCronRes.outcome, 'ok')
+    assert.equal(state.starts, startsBeforeDelayedCron, 'stale cached traffic must not release meltdown or trigger keep-alive start')
+    const afterDelayedSnap = required(await db.prepare('SELECT cdt_overseas_bytes, traffic_updated_at, threshold_triggered_month FROM account_snapshots WHERE account_id = ?')
+      .bind(secondShared.id).first<Pick<SnapshotRow, 'cdt_overseas_bytes' | 'traffic_updated_at' | 'threshold_triggered_month'>>())
+    assert.equal(afterDelayedSnap.cdt_overseas_bytes, 190 * 1024 ** 3)
+    assert.ok(afterDelayedSnap.threshold_triggered_month, 'meltdown must remain active at 190 GB >= 185 GB')
+
+    // 正常无插队的新一轮 Cron 复用同主账号缓存时，必须保留原始采样时间而非伪造当前时刻。
+    const freshCycle = ++cronSequence
+    state.traffic = 191
+    await worker.queue('cdt-monitor-tasks', [{
+      id: crypto.randomUUID(),
+      timestamp: new Date(),
+      attempts: 1,
+      body: { Cron: { account_id: id, scheduled_at: freshCycle } },
+    }])
+    const siblingSourceAt = required(await db.prepare('SELECT traffic_updated_at FROM account_snapshots WHERE account_id = ?')
+      .bind(id).first<number>('traffic_updated_at'))
+    const trafficCallsAfterSource = state.trafficCalls
+    await new Promise(resolve => setTimeout(resolve, 25))
+    await worker.queue('cdt-monitor-tasks', [{
+      id: crypto.randomUUID(),
+      timestamp: new Date(),
+      attempts: 1,
+      body: { Cron: { account_id: secondShared.id, scheduled_at: freshCycle } },
+    }])
+    assert.equal(state.trafficCalls, trafficCallsAfterSource, 'valid same-cycle sibling cron reuses fresh CDT sample')
+    const reusedAt = required(await db.prepare('SELECT traffic_updated_at FROM account_snapshots WHERE account_id = ?')
+      .bind(secondShared.id).first<number>('traffic_updated_at'))
+    assert.equal(reusedAt, siblingSourceAt, 'reused sibling sample preserves original sampling timestamp')
+    console.log('✓ 延迟 Cron 拒绝旧流量缓存覆盖新快照与解除熔断，合法同轮复用保留原始采样时间')
+
+    // 兄弟实例读取缓存后阻塞在 ECS 查询，手动刷新先写下同主账号的更新用量。
+    const peerInstance = 'i-shared-peer'
+    await api(`accounts/${secondShared.id}`, 'PUT', {
+      ...config,
+      name: 'Second',
+      instance_id: peerInstance,
+      traffic_threshold_gb: 185,
+      spot_keep_alive: true,
+    })
+    await db.batch(['account_snapshots', 'traffic_hourly', 'traffic_daily'].map(table =>
+      db.prepare(`DELETE FROM ${table} WHERE account_id = ?`).bind(secondShared.id)))
+    state.traffic = 100
+    const concurrentCycle = ++cronSequence
+    const cronMessage = (accountId: number) => ({
+      id: crypto.randomUUID(),
+      timestamp: new Date(),
+      attempts: 1,
+      body: { Cron: { account_id: accountId, scheduled_at: concurrentCycle } },
+    })
+    const sourceCron = await worker.queue('cdt-monitor-tasks', [cronMessage(id)])
+    assert.equal(sourceCron.retryMessages.length, 0)
+    assert.equal((await snapshot()).cdt_overseas_bytes, 100 * 1024 ** 3)
+    const { promise: peerReachedEcs, resolve: markPeerReached } = Promise.withResolvers<void>()
+    const { promise: peerCanContinue, resolve: resumePeer } = Promise.withResolvers<void>()
+    instanceGate = async url => {
+      if (url.searchParams.get('InstanceIds') === JSON.stringify([peerInstance])) {
+        markPeerReached()
+        await peerCanContinue
+      }
+    }
+    const originalInstance = state.instanceId
+    const startsBeforeRace = state.starts
+    const trafficCallsBeforeRace = state.trafficCalls
+    const pendingCron = worker.queue('cdt-monitor-tasks', [cronMessage(secondShared.id)])
+    try {
+      await Promise.race([peerReachedEcs, pendingCron.then(() => assert.fail('peer must reach the ECS query'))])
+      state.traffic = 190
+      await refresh()
+      assert.equal((await snapshot()).cdt_overseas_bytes, 190 * 1024 ** 3)
+      state.instanceId = peerInstance
+      state.status = 'Stopped'
+    } finally {
+      instanceGate = null
+      resumePeer()
+    }
+    try {
+      const rejected = await pendingCron
+      assert.equal(rejected.retryMessages.length, 1, 'cache invalidated during ECS lookup must retry')
+      assert.equal(state.trafficCalls, trafficCallsBeforeRace + 1)
+      assert.equal(state.starts, startsBeforeRace, 'outdated traffic must not allow keep-alive to start a stopped instance')
+      for (const table of ['account_snapshots', 'traffic_hourly', 'traffic_daily']) {
+        assert.equal(await db.prepare(`SELECT account_id FROM ${table} WHERE account_id = ?`).bind(secondShared.id).first(), null)
+      }
+
+      const retried = await worker.queue('cdt-monitor-tasks', [cronMessage(secondShared.id)])
+      assert.equal(retried.retryMessages.length, 0)
+      const peer = required(await db.prepare('SELECT * FROM account_snapshots WHERE account_id = ?').bind(secondShared.id).first<SnapshotRow>())
+      assert.equal(peer.cdt_overseas_bytes, 190 * 1024 ** 3)
+      assert.ok(peer.threshold_triggered_month)
+      assert.equal(state.starts, startsBeforeRace)
+    } finally {
+      state.instanceId = originalInstance
+    }
+    console.log('✓ ECS 查询期间产生较新流量时，巡检重试，旧缓存不写快照或历史，也不触发保活开机')
+  }
 
   await db.prepare('UPDATE accounts SET enabled = 0 WHERE id != ?').bind(id).run()
   await api(`accounts/${id}`, 'PUT', { ...config, traffic_threshold_gb: 0, spot_keep_alive: true, schedule_mode: 'advanced', schedule_stop_cron: '* * * * *' })
@@ -762,6 +969,7 @@ try {
   console.log('✓ 保活开机失败释放冷却锁，下轮核实状态后重试')
 
   await api('settings/telegram', 'PUT', { enabled: true })
+  const warningsBeforeCron = (await api<ActionLog[]>(`logs?account_id=${id}&action=refresh_warning`)).length
   state.trafficFailed = true
   state.notifyFailed = true
   const beforeNotice = state.notifications
@@ -772,6 +980,8 @@ try {
   assert.equal(state.notifications, beforeNotice + 2)
   await cronAccount(worker, id)
   assert.equal(state.notifications, beforeNotice + 2, 'successful alert is deduplicated')
+  const warningsAfterCron = (await api<ActionLog[]>(`logs?account_id=${id}&action=refresh_warning`)).length
+  assert.equal(warningsAfterCron - warningsBeforeCron, 1, 'identical cron refresh warnings must be deduplicated')
   state.trafficFailed = false
   await api('settings/telegram', 'PUT', { enabled: false })
   console.log('✓ 巡检通知失败后重试，送达后才保留去重锁')
@@ -903,11 +1113,15 @@ try {
     await api('accounts', 'POST', { ...config, name: `Scale ${index}`, traffic_threshold_gb: 0 })
   }
   const cycleAt = Date.now()
+  const scaleTrafficBefore = state.trafficCalls
+  const scaleBalanceBefore = state.balanceCalls
   await worker.scheduled({ cron: '*/5 * * * *', scheduledTime: new Date(cycleAt) })
   await eventually(async () => {
     const count = await db.prepare('SELECT COUNT(*) AS count FROM accounts a JOIN account_snapshots s ON s.account_id = a.id WHERE a.enabled = 1 AND s.traffic_updated_at >= ?').bind(cycleAt).first<number>('count')
     return count === 11
   }, 'all 11 accounts must be sampled within separate D1 budgets')
+  assert.ok(state.trafficCalls - scaleTrafficBefore < 11, 'same cloud account reuses per-cycle CDT traffic across sibling instances')
+  assert.equal(state.balanceCalls, scaleBalanceBefore, 'sibling instances reuse fresh balance of the same cloud account')
   await db.prepare('UPDATE accounts SET enabled = 0 WHERE id != ?').bind(id).run()
   console.log('✓ 11 个账号通过真实 Cron 分发完成采样，每次执行不超过 50 次 D1 调用')
 
@@ -917,7 +1131,8 @@ try {
   await db.prepare("UPDATE account_snapshots SET instances_json = '[]'").run()
   let releaseTraffic!: () => void
   let releaseInstance!: () => void
-  instanceGate = new Promise(resolve => { releaseInstance = resolve })
+  const pendingInstance = new Promise<void>(resolve => { releaseInstance = resolve })
+  instanceGate = () => pendingInstance
   const beforeStatus = await snapshot()
   const statusHistory = await history()
   const statusTrafficCalls = state.trafficCalls
@@ -1681,8 +1896,20 @@ try {
   state.instanceId = nodeAInstanceId
   state.publicIp = reassignedIp
   console.log('✓ 更换 Zone 和 Token 后明确提示旧 Zone 权限不足，恢复授权可重试，运行及停止节点分别同步且不误删其他记录')
+  state.dnsDeleteFailed = true
+  const blockedDelete = await request(`accounts/${dnsId}`, 'DELETE')
+  assert.equal(blockedDelete.status, 502)
+  assert.equal((await blockedDelete.json() as { code: string }).code, 'dns_cleanup_failed')
+  assert.ok(await db.prepare('SELECT id FROM accounts WHERE id = ?').bind(dnsId).first(), 'account must remain in D1 when DDNS cleanup fails')
+  assert.ok(state.dnsRecords.some(r => r.zoneId === nextZone && r.content === reassignedIp), 'failed cleanup keeps Cloudflare A record tracked for retry')
+  assert.equal((await dnsStored()).state.published_ip, reassignedIp)
+  state.dnsDeleteFailed = false
   await api(`accounts/${dnsId}`, 'DELETE')
+  assert.equal(state.dnsRecords.some(r => r.zoneId === nextZone && r.content === reassignedIp), false, 'deleting an account removes its own published DDNS record')
+  assert.ok(state.dnsRecords.some(r => r.zoneId === nextZone && r.content === '192.0.2.20'), 'other nodes in the shared zone stay published')
   await api(`accounts/${second.id}`, 'DELETE')
+  assert.equal(state.dnsRecords.filter(r => r.zoneId === nextZone).length, 0, 'second node record is also cleaned up on deletion')
+  assert.ok(state.dnsRecords.some(r => r.id === 'independent-old-record' && r.zoneId === ddnsInput.zone_id), 'unrelated records remain untouched')
   state.publicIp = null
 
   const attempts = await Promise.all(Array.from({ length: 12 }, () => request('auth/login', 'POST', { username: 'review', password: 'wrong' }, '192.0.2.2')))
@@ -1774,10 +2001,26 @@ try {
   await cronAccount(preRollover.worker, id)
   const meter = (database: D1Database) => database.prepare('SELECT billing_month, threshold_triggered_month FROM account_snapshots WHERE account_id=?').bind(id).first()
   assert.deepEqual(await meter(preRollover.db), { billing_month: previousDay.slice(0, 7), threshold_triggered_month: previousDay.slice(0, 7) })
+  const dailyBucket = Date.parse(nextDay + 'T00:00:00+09:00')
+  const hourlyBucket = Date.parse(nextDay + 'T00:00:00+08:00')
+  assert.equal(await preRollover.db.prepare('SELECT billing_month FROM traffic_daily WHERE account_id = ? AND recorded_at = ?')
+    .bind(id, dailyBucket).first('billing_month'), previousDay.slice(0, 7))
   const rollover = await atLocalTime(nextDay + 'T00:05:00')
   state.traffic = 1
   await cronAccount(rollover.worker, id)
   assert.deepEqual(await meter(rollover.db), { billing_month: nextDay.slice(0, 7), threshold_triggered_month: null })
+  const historyLogin = await request('auth/login', 'POST', {
+    username: 'review', password: 'test-password-only', turnstile_token: 'valid-token',
+  })
+  assert.equal(historyLogin.status, 200)
+  cookie = required(historyLogin.headers.get('set-cookie')).split(';')[0]
+  const historyAtRollover = await api<TrafficHistoryResponse>(`history?account_id=${id}`)
+  assert.deepEqual(historyAtRollover.history.daily.find(point => point.recorded_at === dailyBucket), {
+    recorded_at: dailyBucket, traffic_gb: 1, billing_month: nextDay.slice(0, 7),
+  })
+  assert.deepEqual(historyAtRollover.history.hourly.find(point => point.recorded_at === hourlyBucket), {
+    recorded_at: hourlyBucket, traffic_gb: 1, billing_month: nextDay.slice(0, 7),
+  })
   console.log('✓ 面板使用 UTC+9 时，CDT 按北京时间跨年解除上月熔断')
 
   await rollover.db.batch([

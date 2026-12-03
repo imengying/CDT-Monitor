@@ -24,9 +24,10 @@
     "lint": "cargo clippy --target wasm32-unknown-unknown -- -D warnings",
     "check": "cargo check --target wasm32-unknown-unknown",
     "check:config": "bun run scripts/check-config.ts",
+    "test:web": "bun run --cwd web src/__tests__/regressions.ts",
     "test:worker:built": "node tests/worker.ts",
     "test:worker": "bun run build:worker && bun run test:worker:built",
-    "test": "cargo test --locked && bun run typecheck:web && bun run typecheck:tools && bun run check:config && bun run lint && bun run test:worker"
+    "test": "cargo test --locked && bun run typecheck:web && bun run typecheck:tools && bun run test:web && bun run check:config && bun run lint && bun run test:worker"
   },
   "devDependencies": {
     "@cloudflare/workers-types": "^5.20261201.1",

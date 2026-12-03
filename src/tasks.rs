@@ -149,7 +149,9 @@ async fn consume_account(env: &Env, id: i64, requested_at: i64, cron: bool) -> R
         if !cron {
             return scheduler.refresh_instance(&account).await;
         }
-        let report = scheduler.run_account_cron(&account).await;
+        let report = scheduler
+            .run_account_cron_at(&account, Some(requested_at))
+            .await;
         let summary = report.summary();
         log_info!("账号 {id} 巡检：{summary}");
         if report.accounts_failed > 0 || report.thresholds_fired > 0 {
