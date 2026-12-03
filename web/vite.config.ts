@@ -1,5 +1,10 @@
 import { fileURLToPath, URL } from 'node:url'
+import { readFileSync } from 'node:fs'
+import { stripTypeScriptTypes } from 'node:module'
 import { defineConfig } from 'vite'
+
+const themeInitPath = fileURLToPath(new URL('./src/theme-init.ts', import.meta.url))
+const themeScript = () => stripTypeScriptTypes(readFileSync(themeInitPath, 'utf8'))
 
 /**
  * 前端构建配置（纯 TypeScript，无框架）。
@@ -15,6 +20,22 @@ import { defineConfig } from 'vite'
  * SameSite=Strict，跨端口会被浏览器丢弃。
  */
 export default defineConfig({
+  plugins: [{
+    name: 'theme-init',
+    configureServer(server) {
+      server.middlewares.use('/theme-init.js', (_request, response) => {
+        response.setHeader('Content-Type', 'text/javascript; charset=utf-8')
+        response.end(themeScript())
+      })
+    },
+    generateBundle() {
+      this.emitFile({ type: 'asset', fileName: 'theme-init.js', source: themeScript() })
+    },
+    transformIndexHtml: {
+      order: 'post',
+      handler: () => [{ tag: 'script', attrs: { src: '/theme-init.js' }, injectTo: 'head-prepend' }],
+    },
+  }],
   resolve: {
     alias: {
       '@': fileURLToPath(new URL('./src', import.meta.url)),

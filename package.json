@@ -20,19 +20,27 @@
     "db:migrate:remote": "bunx wrangler d1 migrations apply DB --remote",
     "db:console:local": "bunx wrangler d1 execute DB --local --command",
     "typecheck:web": "bun run --cwd web typecheck",
+    "typecheck:tools": "tsc --noEmit -p tsconfig.json",
     "lint": "cargo clippy --target wasm32-unknown-unknown -- -D warnings",
     "check": "cargo check --target wasm32-unknown-unknown",
     "check:config": "bun run scripts/check-config.ts",
-    "test:worker:built": "node tests/worker.mjs",
+    "test:worker:built": "node tests/worker.ts",
     "test:worker": "bun run build:worker && bun run test:worker:built",
-    "test": "cargo test --locked && bun run typecheck:web && bun run check:config && bun run lint && bun run test:worker"
+    "test": "cargo test --locked && bun run typecheck:web && bun run typecheck:tools && bun run check:config && bun run lint && bun run test:worker"
   },
   "devDependencies": {
-    "wrangler": "4.163.0",
-    "miniflare": "4.20260730.0"
+    "@cloudflare/workers-types": "^5.20261201.1",
+    "@types/bun": "^1.4.5",
+    "@types/node": "^26.6.11",
+    "miniflare": "4.20260730.0",
+    "typescript": "^7.0.2",
+    "wrangler": "4.170.0"
   },
   "overrides": {
-    "workerd": "1.20261117.1"
+    "workerd": "1.20261201.1",
+    "undici": "7.30.3",
+    "ws": "8.23.1",
+    "sharp": "0.35.6"
   },
   "trustedDependencies": [
     "esbuild",
